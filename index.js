@@ -30,6 +30,7 @@ const {
 const {
   TOKEN,
   GUILD_ID = '',
+  YONETICI_ROLE_ID = '',
   MUSIC_ALLOWED_HOSTS = '',
   MUSIC_DIR = 'music',
   PORT = '3000',
@@ -95,7 +96,7 @@ const commands = [
         { name: 'Kuyruğu tekrarla', value: 'queue' },
       )),
   slash('shuffle', 'Bekleyen parçaları karıştır'),
-  slash('leave', 'Botu ses kanalından çıkar'),
+  slash('sesten-cik', 'Yalnızca yönetici rolüyle botu ses kanalından çıkar'),
   slash('youtube-search', 'YouTube arama bağlantısı oluştur; ses akışı yapmaz')
     .addStringOption((o) => o.setName('sorgu').setDescription('YouTube’da aranacak ifade').setRequired(true).setMaxLength(100)),
   slash('music-help', 'Müzik komutlarını ve kaynak kurulumunu göster'),
@@ -348,7 +349,7 @@ const commandNames = {
   volume: '🔊 Ses seviyesi ayarlandı',
   loop: '🔁 Tekrar ayarı güncellendi',
   shuffle: '🔀 Kuyruk karıştırıldı',
-  leave: '👋 Ses kanalından ayrıldım',
+  'sesten-cik': '👋 Sesten çıkıldı',
   'youtube-search': '🔎 YouTube arama bağlantısı',
   'music-help': '🎧 Müzik botu komutları',
 };
@@ -358,6 +359,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
   await interaction.deferReply();
   try {
     const name = interaction.commandName;
+    if (name === 'sesten-cik') {
+      if (!YONETICI_ROLE_ID) throw new Error('Yönetici rolü ayarlanmamış. Hosting Environment alanına YONETICI_ROLE_ID eklenmeli.');
+      const memberRoles = interaction.member?.roles;
+      const hasManagerRole = Array.isArray(memberRoles)
+        ? memberRoles.includes(YONETICI_ROLE_ID)
+        : memberRoles?.cache?.has(YONETICI_ROLE_ID);
+      if (!hasManagerRole) throw new Error('Bu komutu yalnızca yönetici rolüne sahip kişiler kullanabilir.');
+      if (!sessions.has(interaction.guildId)) throw new Error('Bot şu anda bu sunucuda ses kanalında değil.');
+      destroySession(interaction.guildId);
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], 'Bot ses kanalından çıkarıldı; oynatma durduruldu ve kuyruk temizlendi.', colors.info)] });
+    }
+
     if (name === 'play') {
       const track = resolveTrack(interaction.options.getString('kaynak'), interaction.user.id);
       const session = await createOrGetSession(interaction);
@@ -383,7 +396,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         '`/queue` ve `/nowplaying` — sıra/çalan parçayı gör',
         '`/volume seviye:0-100` — ses düzeyini ayarla',
         '`/loop mod:kapalı|parça|kuyruk` ve `/shuffle` — sıra kontrolleri',
-        '`/leave` — botu ses kanalından çıkar',
+        '`/sesten-cik` — yalnızca `YONETICI_ROLE_ID` rolüne sahip kişiler botu ses kanalından çıkarabilir',
         '`/youtube-search sorgu:` — YouTube arama bağlantısı oluşturur, ses akışı yapmaz',
         '',
         'Yerel parçalar `music/` klasöründe bulunmalı. Dış bağlantılar yalnızca `MUSIC_ALLOWED_HOSTS` içinde izin verilen, doğrudan ve kullanım hakkınız olan ses akışlarından kabul edilir.',
@@ -447,10 +460,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (session.queue.length < 2) throw new Error('Karıştırmak için kuyrukta en az iki bekleyen parça olmalı.');
       shuffleQueue(session.queue);
       return await interaction.editReply({ embeds: [makeEmbed(commandNames.shuffle, `**${session.queue.length}** bekleyen parça yeniden sıralandı.`, colors.success)] });
-    }
-    if (name === 'leave') {
-      destroySession(interaction.guildId);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.leave, 'Oynatma durduruldu, kuyruk temizlendi ve bot ses kanalından ayrıldı.', colors.info)] });
     }
     throw new Error('Bu komut tanınmıyor. `/music-help` komutuna bak.');
   } catch (error) {
