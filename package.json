@@ -1,0 +1,22 @@
+{
+  "name": "beyazatli-family-music-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Beyazatlı Family için izinli kaynaklarla Discord müzik botu",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@discordjs/opus": "^0.10.0",
+    "@discordjs/voice": "^0.19.0",
+    "@snazzah/davey": "^0.1.0",
+    "discord.js": "^14",
+    "dotenv": "^16.4.7",
+    "ffmpeg-static": "^5.2.0"
+  }
+}
