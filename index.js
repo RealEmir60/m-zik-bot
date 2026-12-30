@@ -10,6 +10,7 @@ const ffmpegPath = require('ffmpeg-static');
 const {
   Client,
   GatewayIntentBits,
+  ActivityType,
   Events,
   SlashCommandBuilder,
   EmbedBuilder,
@@ -49,6 +50,10 @@ const IDLE_DISCONNECT_MS = 90_000;
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  presence: {
+    status: 'online',
+    activities: [{ name: 'Custom Status', state: 'Beyazatlı Family', type: ActivityType.Custom }],
+  },
 });
 const sessions = new Map();
 const colors = { brand: 0x5865f2, success: 0x2ecc71, info: 0x3498db, warning: 0xf1c40f, error: 0xe74c3c };
