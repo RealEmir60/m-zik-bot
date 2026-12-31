@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
+const { Readable } = require('node:stream');
 const ffmpegPath = require('ffmpeg-static');
 const {
   Client, GatewayIntentBits, ActivityType, Events, SlashCommandBuilder, EmbedBuilder, MessageFlags,
@@ -69,6 +70,7 @@ const audiusTrack = (t) => ({
   duration: t.duration,
   input: `https://api.audius.co/v1/tracks/${t.id}/stream?app_name=${APP}`,
   source: 'Audius',
+  pipe: true,
   pageUrl: t.permalink ? `https://audius.co${t.permalink}` : null,
   image: t.artwork?.['480x480'] ?? null,
 });
@@ -91,6 +93,7 @@ async function jamendo(params, ms) {
     duration: Number(t.duration),
     input: t.audio,
     source: 'Jamendo',
+    pipe: true,
     pageUrl: t.shareurl,
     licenseUrl: t.license_ccurl,
     image: t.image || null,
@@ -103,9 +106,10 @@ async function searchAll(query, ms) {
   return results.flatMap((r) => (r.status === 'fulfilled' ? r.value.slice(0, 8) : []));
 }
 
-async function searchRadio(query, ms = 8000) {
+async function searchRadio(query, ms = 8000, tag = '') {
   const params = new URLSearchParams({ name: query, hidebroken: 'true', order: 'clickcount', reverse: 'true', limit: '15' });
   if (!query) params.set('countrycode', 'TR');
+  if (tag) params.set('tag', tag);
   for (const host of RADIO_HOSTS) {
     try {
       return await getJson(`https://${host}/json/stations/search?${params}`, ms / RADIO_HOSTS.length);
@@ -121,6 +125,8 @@ const radioTrack = (s) => ({
   artist: s.country || 'Radyo',
   input: s.url_resolved,
   source: 'Canlı radyo',
+  live: true,
+  pipe: !s.hls,
   pageUrl: s.homepage?.startsWith('http') ? s.homepage : null,
 });
 
@@ -214,14 +220,37 @@ async function startNext(session) {
   try {
     await session.ready;
     if (session.current !== track) return;
-    const remote = track.local ? [] : [
+    let body = null;
+    if (track.pipe) {
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 15_000);
+      try {
+        const res = await fetch(track.input, { signal: abort.signal, headers: { 'user-agent': `${APP}/1.0` } });
+        if (!res.ok) console.error(`Akış HTTP ${res.status}: ${track.title}`);
+        else body = Readable.fromWeb(res.body);
+      } catch (e) {
+        console.error('Akış indirilemedi, FFmpeg ile denenecek:', e.message, e.cause?.message ?? '');
+      } finally {
+        clearTimeout(timer);
+      }
+      if (session.current !== track) return void body?.destroy();
+    }
+    const remote = track.local || body ? [] : [
       '-protocol_whitelist', 'http,https,tcp,tls,crypto',
       '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
     ];
     const proc = spawn(ffmpegPath, [
-      '-hide_banner', '-loglevel', 'error', '-nostdin', ...remote, '-i', track.input,
+      '-hide_banner', '-loglevel', 'error', ...remote, '-i', body ? 'pipe:0' : track.input,
       '-vn', '-sn', '-dn', '-ac', '2', '-ar', '48000', '-f', 's16le', 'pipe:1',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    proc.stdin.on('error', () => {}); // parça atlanınca oluşan EPIPE önemsiz
+    if (body) {
+      body.on('error', (e) => { console.error('Akış koptu:', e.message); proc.stdin.end(); });
+      proc.on('close', () => body.destroy());
+      body.pipe(proc.stdin);
+    } else {
+      proc.stdin.end();
+    }
     session.ffmpeg = proc;
     proc.stderr.on('data', (chunk) => console.error('FFmpeg:', String(chunk).trim().slice(-500)));
     // Ses kaynağı açılamazsa sessiz kalma, kanala bildir (SIGKILL = botun kendi durdurması)
@@ -365,6 +394,11 @@ async function enqueue(interaction, track) {
   if (session.queue.length >= MAX_QUEUE) throw new Error(`Kuyruk en fazla ${MAX_QUEUE} parça alır.`);
   session.queue.push({ ...track, requesterId: interaction.user.id });
   const place = session.queue.length + (session.current ? 1 : 0);
+  if (session.current?.live) {
+    session.queue.unshift(session.queue.pop());
+    session.skip = true;
+    session.player.stop(true);
+  }
   void startNext(session);
   return embed('✅ Sıraya eklendi', `**${track.title}** — ${track.artist}\nKaynak: ${track.source} · Sıra: **${place}**`, colors.success)
     .setThumbnail(track.image ?? null);
@@ -378,6 +412,9 @@ const commands = [
   slash('oynat', 'Şarkı adıyla ara ve çal').addStringOption(search),
   slash('radyo', 'Canlı radyo ara ve dinle')
     .addStringOption((o) => o.setName('istasyon').setDescription('Radyo adı').setRequired(true).setMaxLength(100).setAutocomplete(true)),
+  slash('turkce', 'Kesintisiz Türkçe müzik çal')
+    .addStringOption((o) => o.setName('tur').setDescription('Müzik türü').setRequired(true)
+      .addChoices(...['Pop', 'Slow', 'Arabesk', 'Türkü', 'Rap', 'Rock'].map((n) => ({ name: n, value: n === 'Türkü' ? 'turku' : n.toLowerCase() })))),
   slash('duraklat', 'Müziği duraklat'),
   slash('devam-et', 'Müziği devam ettir'),
   slash('atla', 'Sıradaki parçaya geç'),
@@ -433,6 +470,16 @@ async function handle(interaction) {
       : (await searchRadio(value))[0];
     if (!station?.url_resolved) throw new Error('Radyo bulunamadı.');
     return enqueue(interaction, radioTrack(station));
+  }
+
+  if (name === 'turkce') {
+    voiceChannelOf(interaction);
+    const tag = interaction.options.getString('tur');
+    let stations = await searchRadio('', 8000, tag);
+    if (!stations.length) stations = await searchRadio(tag);
+    const usable = stations.filter((s) => s.url_resolved && !s.hls && s.countrycode === 'TR').slice(0, 5);
+    if (!usable.length) throw new Error('Bu türde radyo bulunamadı, /radyo ile ara.');
+    return enqueue(interaction, radioTrack(usable[Math.floor(Math.random() * usable.length)]));
   }
 
   const session = activeSession(interaction);
