@@ -17,7 +17,7 @@ const {
 } = require('@discordjs/voice');
 
 const {
-  TOKEN, GUILD_ID = '', YONETICI_ROLE_ID = '', JAMENDO_CLIENT_ID = '', AUDIUS_BEARER_TOKEN = '',
+  TOKEN, GUILD_ID = '', JAMENDO_CLIENT_ID = '', AUDIUS_BEARER_TOKEN = '',
   MUSIC_ALLOWED_HOSTS = '', MUSIC_DIR = 'music', PORT = '3000', BRAND_NAME = 'Beyazatlı Family',
 } = process.env;
 
@@ -29,7 +29,6 @@ fs.mkdirSync(MUSIC_PATH, { recursive: true });
 const ALLOWED_HOSTS = MUSIC_ALLOWED_HOSTS.split(',').map((h) => h.trim().toLowerCase().replace(/^\.|\.$/g, '')).filter(Boolean);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.opus', '.flac', '.m4a', '.aac', '.aiff']);
 const MAX_QUEUE = 100;
-const IDLE_MS = 90_000;
 const APP = 'BeyazatliMusicBot';
 const RADIO_HOSTS = ['de1.api.radio-browser.info', 'de2.api.radio-browser.info'];
 
@@ -185,14 +184,6 @@ function nowPlaying(session) {
 const channelOf = (session) => client.channels.cache.get(session.textChannelId);
 const say = (session, payload) => channelOf(session)?.send(payload).catch((e) => console.error('Mesaj gönderilemedi:', e.message));
 
-function clearIdle(session) {
-  clearTimeout(session.idleTimer);
-  session.idleTimer = null;
-}
-function scheduleIdle(session) {
-  clearIdle(session);
-  session.idleTimer = setTimeout(() => destroySession(session.guildId), IDLE_MS);
-}
 function killFfmpeg(session) {
   const proc = session.ffmpeg;
   session.ffmpeg = null;
@@ -207,7 +198,6 @@ function destroySession(guildId) {
   const session = sessions.get(guildId);
   if (!session) return;
   sessions.delete(guildId);
-  clearIdle(session);
   removePanel(session);
   session.queue.length = 0;
   session.current = null;
@@ -220,7 +210,6 @@ async function startNext(session) {
   if (session.current || !sessions.has(session.guildId)) return;
   const track = session.queue.shift();
   if (!track) return;
-  clearIdle(session);
   session.current = track;
   try {
     await session.ready;
@@ -235,6 +224,13 @@ async function startNext(session) {
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     session.ffmpeg = proc;
     proc.stderr.on('data', (chunk) => console.error('FFmpeg:', String(chunk).trim().slice(-500)));
+    // Ses kaynağı açılamazsa sessiz kalma, kanala bildir (SIGKILL = botun kendi durdurması)
+    proc.on('close', (code, signal) => {
+      if (!code && (!signal || signal === 'SIGKILL')) return;
+      console.error(`FFmpeg kapandı: kod=${code} sinyal=${signal}`);
+      if (session.current === track) session.skip = true;
+      say(session, { embeds: [embed('⚠️ Ses kaynağı hatası', `**${track.title}** çalınamadı (${signal ?? `kod ${code}`}). Ayrıntı logda.`, colors.warning)] });
+    });
     proc.on('error', (e) => console.error('FFmpeg başlatılamadı:', e.message));
 
     session.resource = createAudioResource(proc.stdout, { inputType: StreamType.Raw, inlineVolume: true });
@@ -264,8 +260,7 @@ function onTrackEnd(session) {
   session.skip = false;
   if (session.queue.length) return void startNext(session);
   removePanel(session);
-  scheduleIdle(session);
-  say(session, { embeds: [embed('✅ Kuyruk tamamlandı', 'Yeni parça eklenmezse 90 saniye sonra kanaldan ayrılacağım.', colors.info)] });
+  say(session, { embeds: [embed('✅ Kuyruk tamamlandı', 'Seste bekliyorum, /oynat ile devam edebilirsin.', colors.info)] });
 }
 
 function voiceChannelOf(interaction) {
@@ -299,7 +294,7 @@ async function getSession(interaction) {
   session = {
     guildId: interaction.guildId, voiceChannelId: voice.id, textChannelId: interaction.channelId,
     connection, player, queue: [], current: null, resource: null, ffmpeg: null, message: null,
-    volume: 60, loop: 'off', skip: false, idleTimer: null,
+    volume: 60, loop: 'off', skip: false,
   };
   sessions.set(interaction.guildId, session);
   connection.subscribe(player);
@@ -347,7 +342,6 @@ function control(session, action) {
     killFfmpeg(session);
     session.player.stop(true);
     removePanel(session);
-    scheduleIdle(session);
     return '⏹️ Müzik durduruldu, kuyruk temizlendi.';
   }
   if (action === 'loop') {
@@ -396,8 +390,8 @@ const commands = [
     .addStringOption((o) => o.setName('mod').setDescription('Mod').setRequired(true)
       .addChoices({ name: 'Kapalı', value: 'off' }, { name: 'Parça', value: 'track' }, { name: 'Kuyruk', value: 'queue' })),
   slash('karistir', 'Kuyruğu karıştır'),
-  slash('sese-gir', 'Botu ses kanalına çağır (yönetici)'),
-  slash('sesten-cik', 'Botu ses kanalından çıkar (yönetici)'),
+  slash('sese-gir', 'Botu ses kanalına çağır'),
+  slash('sesten-cik', 'Botu ses kanalından çıkar'),
   slash('muzik-yardim', 'Komutları göster'),
 ];
 
@@ -417,12 +411,12 @@ async function handle(interaction) {
   if (name === 'muzik-yardim') {
     return embed('🎧 Komutlar', commands.map((c) => `\`/${c.name}\` — ${c.description}`).join('\n'), colors.info);
   }
-  if (name === 'sese-gir' || name === 'sesten-cik') {
-    if (!YONETICI_ROLE_ID || !interaction.member.roles.cache.has(YONETICI_ROLE_ID)) throw new Error('Bu komut yalnızca yönetici rolüne açık.');
-    if (name === 'sese-gir') {
-      const session = await getSession(interaction);
-      return embed('🔊 Katıldım', `<#${session.voiceChannelId}> kanalındayım.`, colors.success);
-    }
+  if (name === 'sese-gir') {
+    const session = await getSession(interaction);
+    return embed('🔊 Katıldım', `<#${session.voiceChannelId}> kanalındayım.`, colors.success);
+  }
+  if (name === 'sesten-cik') {
+    if (!sessions.has(interaction.guildId)) throw new Error('Bot seste değil.');
     destroySession(interaction.guildId);
     return embed('👋 Sesten çıkıldı', 'Kuyruk temizlendi.', colors.info);
   }
@@ -510,4 +504,5 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   });
 }
 
+console.log(require('@discordjs/voice').generateDependencyReport());
 client.login(TOKEN);
