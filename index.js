@@ -8,34 +8,17 @@ const http = require('node:http');
 const { spawn } = require('node:child_process');
 const ffmpegPath = require('ffmpeg-static');
 const {
-  Client,
-  GatewayIntentBits,
-  ActivityType,
-  Events,
-  SlashCommandBuilder,
-  EmbedBuilder,
-  MessageFlags,
+  Client, GatewayIntentBits, ActivityType, Events, SlashCommandBuilder, EmbedBuilder, MessageFlags,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle,
 } = require('discord.js');
 const {
-  AudioPlayerStatus,
-  NoSubscriberBehavior,
-  StreamType,
-  VoiceConnectionStatus,
-  createAudioPlayer,
-  createAudioResource,
-  entersState,
-  joinVoiceChannel,
+  AudioPlayerStatus, NoSubscriberBehavior, StreamType, VoiceConnectionStatus,
+  createAudioPlayer, createAudioResource, entersState, joinVoiceChannel,
 } = require('@discordjs/voice');
 
 const {
-  TOKEN,
-  GUILD_ID = '',
-  YONETICI_ROLE_ID = '',
-  JAMENDO_CLIENT_ID = '',
-  MUSIC_ALLOWED_HOSTS = '',
-  MUSIC_DIR = 'music',
-  PORT = '3000',
-  BRAND_NAME = 'Beyazatlı Family',
+  TOKEN, GUILD_ID = '', YONETICI_ROLE_ID = '', JAMENDO_CLIENT_ID = '', AUDIUS_BEARER_TOKEN = '',
+  MUSIC_ALLOWED_HOSTS = '', MUSIC_DIR = 'music', PORT = '3000', BRAND_NAME = 'Beyazatlı Family',
 } = process.env;
 
 if (!TOKEN) throw new Error('TOKEN environment değişkeni eksik.');
@@ -43,547 +26,488 @@ if (!ffmpegPath) throw new Error('FFmpeg bulunamadı. ffmpeg-static paketini kon
 
 const MUSIC_PATH = path.resolve(process.cwd(), MUSIC_DIR);
 fs.mkdirSync(MUSIC_PATH, { recursive: true });
-const ALLOWED_HOSTS = MUSIC_ALLOWED_HOSTS.split(',')
-  .map((host) => host.trim().toLowerCase().replace(/^\.|\.$/g, ''))
-  .filter(Boolean);
+const ALLOWED_HOSTS = MUSIC_ALLOWED_HOSTS.split(',').map((h) => h.trim().toLowerCase().replace(/^\.|\.$/g, '')).filter(Boolean);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.opus', '.flac', '.m4a', '.aac', '.aiff']);
 const MAX_QUEUE = 100;
-const IDLE_DISCONNECT_MS = 90_000;
+const IDLE_MS = 90_000;
+const APP = 'BeyazatliMusicBot';
+const RADIO_HOSTS = ['de1.api.radio-browser.info', 'de2.api.radio-browser.info'];
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
-  presence: {
-    status: 'online',
-    activities: [{ name: 'Custom Status', state: 'Beyazatlı Family', type: ActivityType.Custom }],
-  },
+  presence: { status: 'online', activities: [{ name: 'Custom Status', state: BRAND_NAME, type: ActivityType.Custom }] },
 });
 const sessions = new Map();
 const colors = { brand: 0x5865f2, success: 0x2ecc71, info: 0x3498db, warning: 0xf1c40f, error: 0xe74c3c };
+const loopNames = { off: 'Kapalı', track: 'Parça', queue: 'Kuyruk' };
 
-const makeEmbed = (title, description, color = colors.brand) => new EmbedBuilder()
+const embed = (title, description, color = colors.brand) => new EmbedBuilder()
   .setColor(color)
-  .setAuthor({ name: `${BRAND_NAME} • Müzik`, iconURL: client.user?.displayAvatarURL() ?? undefined })
+  .setAuthor({ name: `${BRAND_NAME} • Müzik`, iconURL: client.user?.displayAvatarURL() })
   .setTitle(title)
   .setDescription(String(description).slice(0, 4000))
-  .setFooter({ text: 'Müzik kontrol paneli' })
   .setTimestamp();
 
-const sendChannel = async (channelId, embed) => {
-  const channel = client.channels.cache.get(channelId);
-  if (channel?.isTextBased()) await channel.send({ embeds: [embed] }).catch((err) => console.error('Kanal mesajı gönderilemedi:', err.message));
-};
+const clock = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : 'Canlı');
 
-const slash = (name, description) => new SlashCommandBuilder()
-  .setName(name)
-  .setDescription(description)
-  .setContexts(0);
+/* ---------- Kaynaklar ---------- */
+async function getJson(url, ms = 10_000, headers = {}) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(ms), headers: { 'user-agent': `${APP}/1.0`, ...headers } });
+  if (!res.ok) throw new Error(`Kaynak yanıt vermedi (HTTP ${res.status}).`);
+  return res.json();
+}
 
-const commands = [
-  slash('oynat', 'Şarkı adı, yerel dosya veya izinli ses bağlantısını çal')
-    .addStringOption((o) => o.setName('kaynak').setDescription('Şarkı adı, music dosya adı veya izinli HTTPS URL').setRequired(true).setMaxLength(1000)),
-  slash('duraklat', 'Çalan müziği duraklat'),
-  slash('devam-et', 'Duraklatılmış müziği devam ettir'),
-  slash('atla', 'Sıradaki parçaya geç'),
-  slash('durdur', 'Müziği durdur ve kuyruğu temizle'),
-  slash('kuyruk', 'Mevcut parçayı ve müzik kuyruğunu göster'),
-  slash('simdi-calan', 'Şu anda çalan parçayı göster'),
-  slash('ses-seviyesi', 'Ses seviyesini ayarla')
-    .addIntegerOption((o) => o.setName('seviye').setDescription('0 ile 100 arasında').setRequired(true).setMinValue(0).setMaxValue(100)),
-  slash('tekrar', 'Tekrar modunu ayarla')
-    .addStringOption((o) => o.setName('mod').setDescription('Tek parça, tüm kuyruk veya kapalı').setRequired(true)
-      .addChoices(
-        { name: 'Kapalı', value: 'off' },
-        { name: 'Parçayı tekrarla', value: 'track' },
-        { name: 'Kuyruğu tekrarla', value: 'queue' },
-      )),
-  slash('karistir', 'Bekleyen parçaları karıştır'),
-  slash('sese-gir', 'Botu bulunduğun ses kanalına çağır'),
-  slash('sesten-cik', 'Yalnızca yönetici rolüyle botu ses kanalından çıkar'),
-  slash('youtube-ara', 'YouTube arama bağlantısı oluştur; ses akışı yapmaz')
-    .addStringOption((o) => o.setName('sorgu').setDescription('YouTube’da aranacak ifade').setRequired(true).setMaxLength(100)),
-  slash('muzik-yardim', 'Müzik komutlarını ve kaynak kurulumunu göster'),
-];
+const audiusGet = (route, params, ms) => getJson(
+  `https://api.audius.co/v1/${route}?${new URLSearchParams({ ...params, app_name: APP })}`,
+  ms,
+  AUDIUS_BEARER_TOKEN ? { authorization: `Bearer ${AUDIUS_BEARER_TOKEN}` } : {},
+);
 
-async function resolveTrack(input, requesterId) {
-  const value = input.trim();
-  if (/^https?:\/\//i.test(value)) {
-    let url;
-    try { url = new URL(value); } catch { throw new Error('Bağlantı biçimi geçerli değil.'); }
-    if (url.protocol !== 'https:') throw new Error('Dış ses kaynaklarında yalnızca HTTPS bağlantıları kabul edilir.');
-    if (url.username || url.password) throw new Error('Kullanıcı adı/parola içeren URL kabul edilmiyor.');
+const audiusTrack = (t) => ({
+  key: `a:${t.id}`,
+  title: t.title,
+  artist: t.user?.name ?? 'Bilinmiyor',
+  duration: t.duration,
+  input: `https://api.audius.co/v1/tracks/${t.id}/stream?app_name=${APP}`,
+  source: 'Audius',
+  pageUrl: t.permalink ? `https://audius.co${t.permalink}` : null,
+  image: t.artwork?.['480x480'] ?? null,
+});
+
+async function searchAudius(query, ms) {
+  const data = await audiusGet('tracks/search', { query }, ms);
+  return (data.data ?? []).filter((t) => t.is_streamable !== false).slice(0, 10).map(audiusTrack);
+}
+
+async function jamendo(params, ms) {
+  if (!JAMENDO_CLIENT_ID) return [];
+  const data = await getJson(`https://api.jamendo.com/v3.0/tracks/?${new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID, format: 'json', limit: '10', audioformat: 'mp32', include: 'licenses', ...params,
+  })}`, ms);
+  if (data.headers?.status !== 'success') throw new Error(data.headers?.error_message || 'Jamendo araması başarısız.');
+  return data.results.filter((t) => t.audio?.startsWith('https://')).map((t) => ({
+    key: `j:${t.id}`,
+    title: t.name,
+    artist: t.artist_name,
+    duration: Number(t.duration),
+    input: t.audio,
+    source: 'Jamendo',
+    pageUrl: t.shareurl,
+    licenseUrl: t.license_ccurl,
+    image: t.image || null,
+  }));
+}
+
+// İki katalogda aynı anda arar; biri çökerse diğeri çalışmaya devam eder
+async function searchAll(query, ms) {
+  const results = await Promise.allSettled([searchAudius(query, ms), jamendo({ search: query }, ms)]);
+  return results.flatMap((r) => (r.status === 'fulfilled' ? r.value.slice(0, 8) : []));
+}
+
+async function searchRadio(query, ms = 8000) {
+  const params = new URLSearchParams({ name: query, hidebroken: 'true', order: 'clickcount', reverse: 'true', limit: '15' });
+  if (!query) params.set('countrycode', 'TR');
+  for (const host of RADIO_HOSTS) {
+    try {
+      return await getJson(`https://${host}/json/stations/search?${params}`, ms / RADIO_HOSTS.length);
+    } catch (error) {
+      console.warn(`Radyo sunucusu ${host}:`, error.message);
+    }
+  }
+  return [];
+}
+
+const radioTrack = (s) => ({
+  title: s.name.trim().slice(0, 200),
+  artist: s.country || 'Radyo',
+  input: s.url_resolved,
+  source: 'Canlı radyo',
+  pageUrl: s.homepage?.startsWith('http') ? s.homepage : null,
+});
+
+async function resolveTrack(value) {
+  const input = value.trim();
+  if (!input) throw new Error('Bir şarkı adı yazmalısın.');
+
+  // Otomatik tamamlamadan seçilen parça
+  const picked = /^([aj]):([\w-]+)$/.exec(input);
+  if (picked) {
+    const track = picked[1] === 'a'
+      ? audiusTrack((await audiusGet(`tracks/${picked[2]}`, {})).data)
+      : (await jamendo({ id: picked[2] }))[0];
+    if (!track) throw new Error('Seçilen parça bulunamadı.');
+    return track;
+  }
+
+  if (/^https?:\/\//i.test(input)) {
+    const url = new URL(input);
     const host = url.hostname.toLowerCase().replace(/\.$/, '');
-    const allowed = ALLOWED_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
-    if (!allowed) {
-      throw new Error(ALLOWED_HOSTS.length
-        ? `Bu alan adı izin listesinde değil. MUSIC_ALLOWED_HOSTS ayarına eklenmesi gerekir.`
-        : 'Dış bağlantı oynatma kapalı. Önce MUSIC_ALLOWED_HOSTS environment değişkenine izinli kaynak alan adını ekleyin.');
-    }
-    return {
-      title: url.pathname.split('/').filter(Boolean).at(-1) || host,
-      input: url.toString(),
-      kind: 'url',
-      sourceLabel: host,
-      requesterId,
-    };
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Yalnızca düz HTTPS bağlantıları kabul edilir.');
+    if (!ALLOWED_HOSTS.some((d) => host === d || host.endsWith(`.${d}`))) throw new Error('Bu alan adı MUSIC_ALLOWED_HOSTS listesinde değil.');
+    return { title: url.pathname.split('/').filter(Boolean).at(-1) || host, artist: host, input: url.toString(), source: host };
   }
 
-  if (!value) throw new Error('Bir şarkı adı, dosya adı veya URL yazmalısın.');
-  if (!value.includes('/') && !value.includes('\\') && value !== '.' && value !== '..') {
-    const requested = value.toLowerCase();
-    const file = fs.readdirSync(MUSIC_PATH).find((name) => name.toLowerCase() === requested);
-    if (file) {
-      const extension = path.extname(file).toLowerCase();
-      if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('Bu dosya biçimi desteklenmiyor.');
-      const fullPath = path.resolve(MUSIC_PATH, file);
-      if (!fullPath.startsWith(`${MUSIC_PATH}${path.sep}`)) throw new Error('Geçersiz dosya yolu.');
-      return {
-        title: path.basename(file, extension),
-        input: fullPath,
-        kind: 'file',
-        sourceLabel: `music/${file}`,
-        requesterId,
-      };
-    }
-  }
+  const file = fs.readdirSync(MUSIC_PATH).find((n) => n.toLowerCase() === input.toLowerCase() && AUDIO_EXTENSIONS.has(path.extname(n).toLowerCase()));
+  if (file) return { title: path.parse(file).name, artist: 'Yerel dosya', input: path.join(MUSIC_PATH, file), source: 'Yerel', local: true };
 
-  if (!JAMENDO_CLIENT_ID) {
-    throw new Error('Şarkı adına göre arama için hosting Environment alanına JAMENDO_CLIENT_ID eklenmeli.');
-  }
-
-  const endpoint = new URL('https://api.jamendo.com/v3.0/tracks/');
-  endpoint.search = new URLSearchParams({
-    client_id: JAMENDO_CLIENT_ID,
-    format: 'json',
-    namesearch: value,
-    type: 'single albumtrack',
-    limit: '10',
-    audioformat: 'mp32',
-    include: 'licenses',
-  }).toString();
-
-  let response;
-  try {
-    response = await fetch(endpoint, { signal: AbortSignal.timeout(15_000) });
-  } catch (error) {
-    throw new Error(`Jamendo aramasına bağlanılamadı: ${error.message}`);
-  }
-  if (!response.ok) throw new Error(`Jamendo API yanıt vermedi (HTTP ${response.status}).`);
-  const data = await response.json();
-  if (data.headers?.status !== 'success') {
-    throw new Error(data.headers?.error_message || 'Jamendo araması başarısız oldu; Client ID ayarını kontrol et.');
-  }
-
-  const match = data.results?.find((item) => item.audio && item.shareurl && (item.license_ccurl || item.licenses?.ccurl || item.licenses?.url));
-  if (!match) throw new Error(`Jamendo kataloğunda “${value}” için çalınabilir bir parça bulunamadı.`);
-  let streamUrl;
-  try { streamUrl = new URL(match.audio); } catch { throw new Error('Jamendo geçerli bir ses akışı adresi döndürmedi.'); }
-  if (streamUrl.protocol !== 'https:') throw new Error('Jamendo güvenli olmayan bir ses bağlantısı döndürdü; parça oynatılamadı.');
-  const licenseUrl = match.license_ccurl || match.licenses?.ccurl || match.licenses?.url || '';
-
-  return {
-    title: match.name || value,
-    input: streamUrl.toString(),
-    kind: 'jamendo',
-    sourceLabel: 'Jamendo',
-    artistName: match.artist_name || 'Sanatçı bilgisi yok',
-    pageUrl: match.shareurl,
-    licenseUrl,
-    requesterId,
-  };
+  const [first] = await searchAll(input);
+  if (!first) throw new Error(`“${input}” için parça bulunamadı. Listeden seçmeyi veya /radyo komutunu dene.`);
+  return first;
 }
 
-function trackAttribution(track) {
-  if (track.kind !== 'jamendo') return '';
-  return [
-    `Sanatçı: ${track.artistName}`,
-    `[Jamendo parça sayfası](${track.pageUrl})`,
-    track.licenseUrl ? `[Lisans bilgisi](${track.licenseUrl})` : null,
-    'Katalog: Jamendo',
-  ].filter(Boolean).join('\n');
+/* ---------- Oynatma ---------- */
+function panel(session) {
+  const button = (id, label, style = ButtonStyle.Secondary) => new ButtonBuilder().setCustomId(`muzik:${id}`).setLabel(label).setStyle(style);
+  return new ActionRowBuilder().addComponents(
+    button('pause', session.player.state.status === AudioPlayerStatus.Paused ? '▶️ Devam' : '⏸️ Duraklat', ButtonStyle.Primary),
+    button('skip', '⏭️ Atla'),
+    button('loop', `🔁 ${loopNames[session.loop]}`),
+    button('shuffle', '🔀 Karıştır'),
+    button('stop', '⏹️ Durdur', ButtonStyle.Danger),
+  );
 }
 
-function clearIdleTimer(session) {
-  if (session.idleTimer) clearTimeout(session.idleTimer);
+function nowPlaying(session) {
+  const t = session.current;
+  const links = [t.pageUrl && `[Parça sayfası](${t.pageUrl})`, t.licenseUrl && `[Lisans](${t.licenseUrl})`].filter(Boolean).join(' · ');
+  return embed('🎶 Şimdi çalıyor', [`**${t.title}**`, links].filter(Boolean).join('\n'), colors.success)
+    .addFields(
+      { name: 'Sanatçı', value: String(t.artist).slice(0, 100), inline: true },
+      { name: 'Süre', value: clock(t.duration), inline: true },
+      { name: 'Kaynak', value: t.source, inline: true },
+      { name: 'İsteyen', value: `<@${t.requesterId}>`, inline: true },
+      { name: 'Ses', value: `%${session.volume}`, inline: true },
+      { name: 'Sırada', value: `${session.queue.length}`, inline: true },
+    )
+    .setThumbnail(t.image ?? null);
+}
+
+const channelOf = (session) => client.channels.cache.get(session.textChannelId);
+const say = (session, payload) => channelOf(session)?.send(payload).catch((e) => console.error('Mesaj gönderilemedi:', e.message));
+
+function clearIdle(session) {
+  clearTimeout(session.idleTimer);
   session.idleTimer = null;
+}
+function scheduleIdle(session) {
+  clearIdle(session);
+  session.idleTimer = setTimeout(() => destroySession(session.guildId), IDLE_MS);
+}
+function killFfmpeg(session) {
+  const proc = session.ffmpeg;
+  session.ffmpeg = null;
+  if (proc && proc.exitCode === null) proc.kill('SIGKILL');
+}
+function removePanel(session) {
+  session.message?.edit({ components: [] }).catch(() => {});
+  session.message = null;
 }
 
 function destroySession(guildId) {
   const session = sessions.get(guildId);
   if (!session) return;
-  session.manualStop = true;
-  clearIdleTimer(session);
-  session.queue.length = 0;
-  const ffmpeg = session.ffmpeg;
-  session.ffmpeg = null;
-  if (ffmpeg && ffmpeg.exitCode === null) ffmpeg.kill('SIGKILL');
-  session.player.stop(true);
-  session.connection.destroy();
   sessions.delete(guildId);
+  clearIdle(session);
+  removePanel(session);
+  session.queue.length = 0;
+  session.current = null;
+  killFfmpeg(session);
+  session.player.stop(true);
+  if (session.connection.state.status !== VoiceConnectionStatus.Destroyed) session.connection.destroy();
 }
 
-function getVoiceChannel(interaction) {
+async function startNext(session) {
+  if (session.current || !sessions.has(session.guildId)) return;
+  const track = session.queue.shift();
+  if (!track) return;
+  clearIdle(session);
+  session.current = track;
+  try {
+    await session.ready;
+    if (session.current !== track) return;
+    const remote = track.local ? [] : [
+      '-protocol_whitelist', 'http,https,tcp,tls,crypto',
+      '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+    ];
+    const proc = spawn(ffmpegPath, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', ...remote, '-i', track.input,
+      '-vn', '-sn', '-dn', '-ac', '2', '-ar', '48000', '-f', 's16le', 'pipe:1',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    session.ffmpeg = proc;
+    proc.stderr.on('data', (chunk) => console.error('FFmpeg:', String(chunk).trim().slice(-500)));
+    proc.on('error', (e) => console.error('FFmpeg başlatılamadı:', e.message));
+
+    session.resource = createAudioResource(proc.stdout, { inputType: StreamType.Raw, inlineVolume: true });
+    session.resource.volume.setVolume(session.volume / 100);
+    session.player.play(session.resource);
+    removePanel(session);
+    session.message = await say(session, { embeds: [nowPlaying(session)], components: [panel(session)] });
+  } catch (error) {
+    console.error('Parça başlatılamadı:', error.message);
+    session.current = null;
+    killFfmpeg(session);
+    await say(session, { embeds: [embed('⚠️ Parça açılamadı', `**${track.title}** oynatılamadı.`, colors.warning)] });
+    void startNext(session);
+  }
+}
+
+function onTrackEnd(session) {
+  const ended = session.current;
+  if (!ended) return; // /durdur ile zaten temizlendi
+  session.current = null;
+  session.resource = null;
+  killFfmpeg(session);
+  if (!session.skip) {
+    if (session.loop === 'track') session.queue.unshift(ended);
+    else if (session.loop === 'queue') session.queue.push(ended);
+  }
+  session.skip = false;
+  if (session.queue.length) return void startNext(session);
+  removePanel(session);
+  scheduleIdle(session);
+  say(session, { embeds: [embed('✅ Kuyruk tamamlandı', 'Yeni parça eklenmezse 90 saniye sonra kanaldan ayrılacağım.', colors.info)] });
+}
+
+function voiceChannelOf(interaction) {
   const channel = interaction.member?.voice?.channel;
   if (!channel) throw new Error('Önce bir ses kanalına katılmalısın.');
   return channel;
 }
 
-function getSessionForVoice(interaction) {
-  const voiceChannel = getVoiceChannel(interaction);
+function activeSession(interaction) {
   const session = sessions.get(interaction.guildId);
-  if (!session) throw new Error('Şu anda aktif bir müzik kuyruğu yok. `/oynat` ile parça ekleyebilirsin.');
-  if (session.voiceChannelId !== voiceChannel.id) throw new Error('Bu komutu müzik botuyla aynı ses kanalındayken kullanmalısın.');
-  clearIdleTimer(session);
-  session.textChannelId = interaction.channelId;
+  if (!session) throw new Error('Aktif müzik yok. `/oynat` ile başlayabilirsin.');
+  if (session.voiceChannelId !== voiceChannelOf(interaction).id) throw new Error('Botla aynı ses kanalında olmalısın.');
   return session;
 }
 
-async function createOrGetSession(interaction) {
-  const voiceChannel = getVoiceChannel(interaction);
+async function getSession(interaction) {
+  const voice = voiceChannelOf(interaction);
   let session = sessions.get(interaction.guildId);
   if (session) {
-    if (session.voiceChannelId !== voiceChannel.id) throw new Error('Bot başka bir ses kanalında müzik çalıyor.');
-    clearIdleTimer(session);
+    if (session.voiceChannelId !== voice.id) throw new Error('Bot başka bir ses kanalında.');
     session.textChannelId = interaction.channelId;
     await session.ready;
     return session;
   }
-
-  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+  if (!voice.joinable) throw new Error('O kanala bağlanma iznim yok.');
   const connection = joinVoiceChannel({
-    channelId: voiceChannel.id,
-    guildId: interaction.guildId,
-    adapterCreator: interaction.guild.voiceAdapterCreator,
-    selfDeaf: true,
-    selfMute: true,
+    channelId: voice.id, guildId: interaction.guildId, adapterCreator: interaction.guild.voiceAdapterCreator,
+    selfDeaf: true, selfMute: false,
   });
+  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
   session = {
-    guildId: interaction.guildId,
-    voiceChannelId: voiceChannel.id,
-    textChannelId: interaction.channelId,
-    player,
-    connection,
-    queue: [],
-    current: null,
-    resource: null,
-    ffmpeg: null,
-    volume: 60,
-    loop: 'off',
-    skipCurrent: false,
-    manualStop: false,
-    starting: false,
-    idleTimer: null,
-    ready: null,
+    guildId: interaction.guildId, voiceChannelId: voice.id, textChannelId: interaction.channelId,
+    connection, player, queue: [], current: null, resource: null, ffmpeg: null, message: null,
+    volume: 60, loop: 'off', skip: false, idleTimer: null,
   };
   sessions.set(interaction.guildId, session);
   connection.subscribe(player);
-  session.ready = entersState(connection, VoiceConnectionStatus.Ready, 20_000)
-    .catch((err) => {
-      destroySession(interaction.guildId);
-      throw new Error(`Ses kanalına bağlanılamadı: ${err.message}`);
-    });
-
-  player.on(AudioPlayerStatus.Idle, () => {
-    if (session.manualStop) {
-      session.manualStop = false;
-      return;
-    }
-    const ended = session.current;
-    session.current = null;
-    session.resource = null;
-    const ffmpeg = session.ffmpeg;
-    session.ffmpeg = null;
-    if (ffmpeg && ffmpeg.exitCode === null) ffmpeg.kill('SIGKILL');
-
-    const wasSkipped = session.skipCurrent;
-    session.skipCurrent = false;
-    if (ended && !wasSkipped) {
-      if (session.loop === 'track') session.queue.unshift(ended);
-      else if (session.loop === 'queue') session.queue.push(ended);
-    }
-
-    if (session.queue.length) {
-      void startNext(session);
-    } else if (ended) {
-      void sendChannel(session.textChannelId, makeEmbed('✅ Kuyruk tamamlandı', 'Sırada başka parça kalmadı. Bot 90 saniye içinde ses kanalından ayrılacak.', colors.info));
-      session.idleTimer = setTimeout(() => destroySession(session.guildId), IDLE_DISCONNECT_MS);
-      session.idleTimer.unref?.();
+  player.on(AudioPlayerStatus.Idle, () => onTrackEnd(session));
+  player.on('error', (e) => { console.error('Oynatıcı hatası:', e.message); session.skip = true; });
+  connection.on('error', (e) => console.error('Ses bağlantısı:', e.message));
+  // Kanaldan atılırsa oturumu temizle, kanal taşınmasında bekle
+  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    try {
+      await Promise.race([
+        entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+        entersState(connection, VoiceConnectionStatus.Connecting, 5000),
+      ]);
+    } catch {
+      destroySession(session.guildId);
     }
   });
-
-  player.on('error', (error) => {
-    if (session.manualStop) return;
-    console.error('Oynatıcı hatası:', error.message);
-    const failed = session.current;
-    session.skipCurrent = true;
-    void sendChannel(session.textChannelId, makeEmbed('⚠️ Parça oynatılamadı', `${failed?.title ?? 'Bilinmeyen parça'} açılamadı; kuyruktaki sonraki parçaya geçiliyor.`, colors.warning));
-    const ffmpeg = session.ffmpeg;
-    session.ffmpeg = null;
-    if (ffmpeg && ffmpeg.exitCode === null) ffmpeg.kill('SIGKILL');
-    session.player.stop(true);
-    setTimeout(() => {
-      if (failed && session.current === failed) {
-        session.current = null;
-        session.skipCurrent = false;
-        if (session.queue.length) void startNext(session);
-      }
-    }, 100).unref?.();
+  session.ready = entersState(connection, VoiceConnectionStatus.Ready, 20_000).catch((e) => {
+    destroySession(session.guildId);
+    throw new Error(`Ses kanalına bağlanılamadı: ${e.message}`);
   });
-
   await session.ready;
   return session;
 }
 
-async function startNext(session) {
-  if (session.starting || session.current) return;
-  clearIdleTimer(session);
-  const track = session.queue.shift();
-  if (!track) return;
-
-  session.starting = true;
-  session.current = track;
-  session.skipCurrent = false;
-  try {
-    await session.ready;
-    if (!sessions.has(session.guildId)) return;
-    const ffmpeg = spawn(ffmpegPath, [
-      '-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-i', track.input,
-      '-vn', '-sn', '-dn',
-      '-ac', '2', '-ar', '48000', '-f', 's16le', 'pipe:1',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    session.ffmpeg = ffmpeg;
-    let errorText = '';
-    ffmpeg.stderr.on('data', (chunk) => { errorText = `${errorText}${chunk}`.slice(-1200); });
-    ffmpeg.once('error', (error) => {
-      console.error('FFmpeg başlatılamadı:', error.message);
-      if (session.current === track) session.player.stop(true);
-    });
-    ffmpeg.once('close', (code) => {
-      if (code && code !== 0 && session.current === track && !session.manualStop) {
-        console.error(`FFmpeg çıkış kodu ${code}:`, errorText.trim());
-      }
-    });
-
-    const resource = createAudioResource(ffmpeg.stdout, { inputType: StreamType.Raw, inlineVolume: true });
-    resource.volume.setVolume(session.volume / 100);
-    session.resource = resource;
-    session.player.play(resource);
-    const playingDetails = [`**${track.title}**`, trackAttribution(track), `Kaynak: ${track.sourceLabel}`, `İsteyen: <@${track.requesterId}>`].filter(Boolean).join('\n');
-    await sendChannel(session.textChannelId, makeEmbed('🎵 Şimdi çalıyor', playingDetails, colors.success));
-  } catch (error) {
-    console.error('Parça başlatılamadı:', error.message);
+// Komutlar ve butonlar aynı işlemleri kullanır
+function control(session, action) {
+  const paused = session.player.state.status === AudioPlayerStatus.Paused;
+  if (action === 'pause' || action === 'resume') {
+    const resume = action === 'resume' || paused;
+    if (!(resume ? session.player.unpause() : session.player.pause())) throw new Error('Bu işlem şu an yapılamıyor.');
+    return resume ? '▶️ Müzik devam ediyor.' : '⏸️ Müzik duraklatıldı.';
+  }
+  if (action === 'skip') {
+    if (!session.current) throw new Error('Atlanacak parça yok.');
+    const { title } = session.current;
+    session.skip = true;
+    session.player.stop(true);
+    return `⏭️ **${title}** atlandı.`;
+  }
+  if (action === 'stop') {
+    session.queue.length = 0;
     session.current = null;
-    session.resource = null;
-    const ffmpeg = session.ffmpeg;
-    session.ffmpeg = null;
-    if (ffmpeg && ffmpeg.exitCode === null) ffmpeg.kill('SIGKILL');
-    await sendChannel(session.textChannelId, makeEmbed('⚠️ Parça açılamadı', `**${track.title}** oynatılamadı. Kaynağın doğrudan ses akışı olduğundan ve botun erişebildiğinden emin ol.`, colors.warning));
-  } finally {
-    session.starting = false;
-    if (!session.current && session.queue.length) setImmediate(() => void startNext(session));
+    session.skip = false;
+    killFfmpeg(session);
+    session.player.stop(true);
+    removePanel(session);
+    scheduleIdle(session);
+    return '⏹️ Müzik durduruldu, kuyruk temizlendi.';
   }
-}
-
-function scheduleIdleDisconnect(session) {
-  clearIdleTimer(session);
-  session.idleTimer = setTimeout(() => destroySession(session.guildId), IDLE_DISCONNECT_MS);
-  session.idleTimer.unref?.();
-}
-
-function shuffleQueue(queue) {
-  for (let i = queue.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [queue[i], queue[j]] = [queue[j], queue[i]];
+  if (action === 'loop') {
+    session.loop = { off: 'track', track: 'queue', queue: 'off' }[session.loop];
+    return `🔁 Tekrar: **${loopNames[session.loop]}**`;
   }
+  if (action === 'shuffle') {
+    const q = session.queue;
+    if (q.length < 2) throw new Error('Kuyrukta en az iki parça olmalı.');
+    for (let i = q.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [q[i], q[j]] = [q[j], q[i]];
+    }
+    return '🔀 Kuyruk karıştırıldı.';
+  }
+  throw new Error('Bilinmeyen işlem.');
 }
 
-const commandNames = {
-  oynat: '🎵 Parça sıraya eklendi',
-  duraklat: '⏸️ Müzik duraklatıldı',
-  'devam-et': '▶️ Müzik devam ediyor',
-  atla: '⏭️ Parça atlandı',
-  durdur: '⏹️ Oynatma durduruldu',
-  kuyruk: '📜 Müzik kuyruğu',
-  'simdi-calan': '🎶 Şu an çalıyor',
-  'ses-seviyesi': '🔊 Ses seviyesi ayarlandı',
-  tekrar: '🔁 Tekrar ayarı güncellendi',
-  karistir: '🔀 Kuyruk karıştırıldı',
-  'sese-gir': '🔊 Ses kanalına katıldım',
-  'sesten-cik': '👋 Sesten çıkıldı',
-  'youtube-ara': '🔎 YouTube arama bağlantısı',
-  'muzik-yardim': '🎧 Müzik botu komutları',
-};
+async function enqueue(interaction, track) {
+  const session = await getSession(interaction);
+  if (session.queue.length >= MAX_QUEUE) throw new Error(`Kuyruk en fazla ${MAX_QUEUE} parça alır.`);
+  session.queue.push({ ...track, requesterId: interaction.user.id });
+  const place = session.queue.length + (session.current ? 1 : 0);
+  void startNext(session);
+  return embed('✅ Sıraya eklendi', `**${track.title}** — ${track.artist}\nKaynak: ${track.source} · Sıra: **${place}**`, colors.success)
+    .setThumbnail(track.image ?? null);
+}
+
+/* ---------- Komutlar ---------- */
+const slash = (name, description) => new SlashCommandBuilder().setName(name).setDescription(description).setContexts(0);
+const search = (o) => o.setName('sarki').setDescription('Yazmaya başla, listeden seç').setRequired(true).setMaxLength(100).setAutocomplete(true);
+
+const commands = [
+  slash('oynat', 'Şarkı adıyla ara ve çal').addStringOption(search),
+  slash('radyo', 'Canlı radyo ara ve dinle')
+    .addStringOption((o) => o.setName('istasyon').setDescription('Radyo adı').setRequired(true).setMaxLength(100).setAutocomplete(true)),
+  slash('duraklat', 'Müziği duraklat'),
+  slash('devam-et', 'Müziği devam ettir'),
+  slash('atla', 'Sıradaki parçaya geç'),
+  slash('durdur', 'Müziği durdur ve kuyruğu temizle'),
+  slash('kuyruk', 'Kuyruğu göster'),
+  slash('simdi-calan', 'Kontrol panelini göster'),
+  slash('ses-seviyesi', 'Ses seviyesini ayarla')
+    .addIntegerOption((o) => o.setName('seviye').setDescription('0-100').setRequired(true).setMinValue(0).setMaxValue(100)),
+  slash('tekrar', 'Tekrar modunu ayarla')
+    .addStringOption((o) => o.setName('mod').setDescription('Mod').setRequired(true)
+      .addChoices({ name: 'Kapalı', value: 'off' }, { name: 'Parça', value: 'track' }, { name: 'Kuyruk', value: 'queue' })),
+  slash('karistir', 'Kuyruğu karıştır'),
+  slash('sese-gir', 'Botu ses kanalına çağır (yönetici)'),
+  slash('sesten-cik', 'Botu ses kanalından çıkar (yönetici)'),
+  slash('muzik-yardim', 'Komutları göster'),
+];
+
+async function autocomplete(interaction) {
+  const query = interaction.options.getFocused().trim();
+  let choices = [];
+  if (interaction.commandName === 'radyo') {
+    choices = (await searchRadio(query, 2400)).map((s) => ({ name: `📻 ${s.name.trim()} (${s.countrycode})`, value: s.stationuuid }));
+  } else if (query.length >= 2) {
+    choices = (await searchAll(query, 2300)).map((t) => ({ name: `${t.title} — ${t.artist} [${clock(t.duration)}] · ${t.source}`, value: t.key }));
+  }
+  await interaction.respond(choices.slice(0, 25).map((c) => ({ name: c.name.slice(0, 100), value: c.value })));
+}
+
+async function handle(interaction) {
+  const name = interaction.commandName;
+  if (name === 'muzik-yardim') {
+    return embed('🎧 Komutlar', commands.map((c) => `\`/${c.name}\` — ${c.description}`).join('\n'), colors.info);
+  }
+  if (name === 'sese-gir' || name === 'sesten-cik') {
+    if (!YONETICI_ROLE_ID || !interaction.member.roles.cache.has(YONETICI_ROLE_ID)) throw new Error('Bu komut yalnızca yönetici rolüne açık.');
+    if (name === 'sese-gir') {
+      const session = await getSession(interaction);
+      return embed('🔊 Katıldım', `<#${session.voiceChannelId}> kanalındayım.`, colors.success);
+    }
+    destroySession(interaction.guildId);
+    return embed('👋 Sesten çıkıldı', 'Kuyruk temizlendi.', colors.info);
+  }
+  if (name === 'oynat') {
+    voiceChannelOf(interaction);
+    return enqueue(interaction, await resolveTrack(interaction.options.getString('sarki')));
+  }
+  if (name === 'radyo') {
+    voiceChannelOf(interaction);
+    const value = interaction.options.getString('istasyon').trim();
+    const isId = /^[0-9a-f-]{36}$/i.test(value);
+    const station = isId
+      ? (await getJson(`https://${RADIO_HOSTS[0]}/json/stations/byuuid/${value}`))[0]
+      : (await searchRadio(value))[0];
+    if (!station?.url_resolved) throw new Error('Radyo bulunamadı.');
+    return enqueue(interaction, radioTrack(station));
+  }
+
+  const session = activeSession(interaction);
+  session.textChannelId = interaction.channelId;
+  const actions = { duraklat: 'pause', 'devam-et': 'resume', atla: 'skip', durdur: 'stop', karistir: 'shuffle' };
+  if (actions[name]) return embed('🎛️ Müzik', control(session, actions[name]), colors.info);
+  if (name === 'ses-seviyesi') {
+    session.volume = interaction.options.getInteger('seviye');
+    session.resource?.volume?.setVolume(session.volume / 100);
+    return embed('🔊 Ses seviyesi', `**%${session.volume}**`, colors.success);
+  }
+  if (name === 'tekrar') {
+    session.loop = interaction.options.getString('mod');
+    return embed('🔁 Tekrar', `**${loopNames[session.loop]}**`, colors.success);
+  }
+  if (!session.current) throw new Error('Şu anda parça çalmıyor.');
+  if (name === 'simdi-calan') return { embed: nowPlaying(session), row: panel(session) };
+  const lines = session.queue.slice(0, 15).map((t, n) => `**${n + 1}.** ${t.title} — ${t.artist} (${clock(t.duration)})`);
+  const more = session.queue.length > 15 ? `\n… ve ${session.queue.length - 15} parça daha.` : '';
+  return embed('📜 Kuyruk', `▶️ **${session.current.title}**\n${lines.join('\n')}${more}`, colors.info);
+}
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand() || !interaction.inGuild()) return;
-  await interaction.deferReply();
+  if (!interaction.inGuild()) return;
+  if (interaction.isAutocomplete()) {
+    return void autocomplete(interaction).catch((e) => console.warn('Arama önerisi:', e.message));
+  }
+  const isButton = interaction.isButton() && interaction.customId.startsWith('muzik:');
+  if (!isButton && !interaction.isChatInputCommand()) return;
   try {
-    const name = interaction.commandName;
-    if (name === 'sese-gir' || name === 'sesten-cik') {
-      if (!YONETICI_ROLE_ID) throw new Error('Yönetici rolü ayarlanmamış. Hosting Environment alanına YONETICI_ROLE_ID eklenmeli.');
-      const memberRoles = interaction.member?.roles;
-      const hasManagerRole = Array.isArray(memberRoles)
-        ? memberRoles.includes(YONETICI_ROLE_ID)
-        : memberRoles?.cache?.has(YONETICI_ROLE_ID);
-      if (!hasManagerRole) throw new Error('Bu komutu yalnızca YONETICI_ROLE_ID rolüne sahip kişiler kullanabilir.');
-      if (name === 'sese-gir') {
-        const session = await createOrGetSession(interaction);
-        return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], `Bot <#${session.voiceChannelId}> kanalına katıldı. Müzik başlatmak için /oynat kullanabilirsin.`, colors.success)] });
-      }
-      if (!sessions.has(interaction.guildId)) throw new Error('Bot şu anda bu sunucuda ses kanalında değil.');
-      destroySession(interaction.guildId);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], 'Bot ses kanalından çıkarıldı; oynatma durduruldu ve kuyruk temizlendi.', colors.info)] });
+    if (isButton) {
+      const session = activeSession(interaction);
+      const action = interaction.customId.split(':')[1];
+      const text = control(session, action);
+      if (action === 'stop') return void await interaction.reply({ embeds: [embed('🎛️ Müzik', `${text}\n${interaction.user}`, colors.warning)] });
+      if (action === 'skip' || !session.current) return void await interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
+      return void await interaction.update({ embeds: [nowPlaying(session)], components: [panel(session)] });
     }
-
-    if (name === 'oynat') {
-      const track = await resolveTrack(interaction.options.getString('kaynak'), interaction.user.id);
-      const session = await createOrGetSession(interaction);
-      if (session.queue.length >= MAX_QUEUE) throw new Error(`Kuyruk en fazla ${MAX_QUEUE} bekleyen parçayı alabilir.`);
-      session.queue.push(track);
-      if (!session.current && !session.starting) void startNext(session);
-      const place = session.current ? session.queue.length : 1;
-      const queuedDetails = [`**${track.title}** kuyruğa eklendi.`, trackAttribution(track), `Kaynak: ${track.sourceLabel}`, `İsteyen: ${interaction.user}`, `Sıra: **${place}**`].filter(Boolean).join('\n');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.oynat, queuedDetails, colors.success)] });
-    }
-
-    if (name === 'youtube-ara') {
-      const query = interaction.options.getString('sorgu');
-      const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], `[YouTube’da “${query}” aramasını aç](${url})\n\nBu komut yalnızca YouTube arama bağlantısı oluşturur; ses çekmez veya ses kanalında oynatmaz.`, colors.info)] });
-    }
-
-    if (name === 'muzik-yardim') {
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], [
-        '`/oynat kaynak:<şarkı adı|dosya adı|izinli HTTPS URL>` — şarkı adını Jamendo’da arar; yerel dosya/URL de çalar',
-        '`/duraklat` ve `/devam-et` — duraklat/devam ettir',
-        '`/sese-gir` — yönetici rolüyle botu bulunduğun ses kanalına çağır',
-        '`/atla` — sıradaki parçaya geç',
-        '`/durdur` — çalanı durdur ve kuyruğu boşalt',
-        '`/kuyruk` ve `/simdi-calan` — sıra/çalan parçayı gör',
-        '`/ses-seviyesi seviye:0-100` — ses düzeyini ayarla',
-        '`/tekrar mod:kapalı|parça|kuyruk` ve `/karistir` — sıra kontrolleri',
-        '`/sesten-cik` — yönetici rolüyle botu ses kanalından çıkar',
-        '`/youtube-ara sorgu:` — YouTube arama bağlantısı oluşturur, ses akışı yapmaz',
-        '',
-        'Şarkı adıyla arama için `JAMENDO_CLIENT_ID` Environment değişkeni gerekir. Jamendo sonuçlarında sanatçı ve kaynak bağlantısı gösterilir; katalog, tüm popüler şarkıları kapsamayabilir.',
-        'Yerel parçalar `music/` klasöründe bulunmalı. Diğer dış bağlantılar yalnızca `MUSIC_ALLOWED_HOSTS` içinde izin verilen, doğrudan ve kullanım hakkınız olan ses akışlarından kabul edilir.',
-      ].join('\n'), colors.info)] });
-    }
-
-    const session = getSessionForVoice(interaction);
-    if (name === 'duraklat') {
-      if (!session.current || !session.player.pause()) throw new Error('Şu anda duraklatılabilecek bir parça yok.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.duraklat, `**${session.current.title}** duraklatıldı.`, colors.info)] });
-    }
-    if (name === 'devam-et') {
-      if (!session.player.unpause()) throw new Error('Oynatıcı duraklatılmış durumda değil.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames['devam-et'], session.current ? `**${session.current.title}** devam ediyor.` : 'Oynatma devam ediyor.', colors.success)] });
-    }
-    if (name === 'atla') {
-      if (!session.current) throw new Error('Atlanacak parça yok.');
-      const skipped = session.current;
-      const oldProcess = session.ffmpeg;
-      session.ffmpeg = null;
-      session.skipCurrent = true;
-      session.player.stop(true);
-      if (oldProcess && oldProcess.exitCode === null) oldProcess.kill('SIGKILL');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.atla, `**${skipped.title}** atlandı.`, colors.info)] });
-    }
-    if (name === 'durdur') {
-      const oldProcess = session.ffmpeg;
-      session.ffmpeg = null;
-      session.manualStop = true;
-      session.current = null;
-      session.resource = null;
-      session.queue.length = 0;
-      session.skipCurrent = false;
-      if (oldProcess && oldProcess.exitCode === null) oldProcess.kill('SIGKILL');
-      session.player.stop(true);
-      setImmediate(() => { session.manualStop = false; });
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.durdur, 'Çalan parça durduruldu ve bekleyen kuyruk temizlendi. Bot ses kanalında kalacak.', colors.warning)] });
-    }
-    if (name === 'kuyruk') {
-      const tracks = [...(session.current ? [session.current] : []), ...session.queue];
-      if (!tracks.length) throw new Error('Kuyruk boş.');
-      const lines = tracks.slice(0, 20).map((track, index) => {
-        const artist = track.artistName ? ` — ${track.artistName}` : '';
-        const link = track.pageUrl ? ` · [Jamendo parça sayfası](${track.pageUrl})` : '';
-        return `${index === 0 && session.current ? '▶️' : `**${index + 1}.**`} **${track.title}**${artist} · ${track.sourceLabel}${link}`;
-      });
-      const more = tracks.length > 20 ? `\n… ve **${tracks.length - 20}** parça daha.` : '';
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.kuyruk, `${lines.join('\n')}${more}\n\nBekleyen: **${session.queue.length}** · Tekrar: **${session.loop}**`, colors.info)] });
-    }
-    if (name === 'simdi-calan') {
-      if (!session.current) throw new Error('Şu anda parça çalmıyor.');
-      const details = [`**${session.current.title}**`, trackAttribution(session.current), `Kaynak: ${session.current.sourceLabel}`, `İsteyen: <@${session.current.requesterId}>`, `Tekrar: **${session.loop}**`].filter(Boolean).join('\n');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames['simdi-calan'], details, colors.success)] });
-    }
-    if (name === 'ses-seviyesi') {
-      const volume = interaction.options.getInteger('seviye');
-      session.volume = volume;
-      session.resource?.volume?.setVolume(volume / 100);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames['ses-seviyesi'], `Yeni ses seviyesi: **${volume}%**`, colors.success)] });
-    }
-    if (name === 'tekrar') {
-      session.loop = interaction.options.getString('mod');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.tekrar, `Tekrar modu: **${session.loop}**`, colors.success)] });
-    }
-    if (name === 'karistir') {
-      if (session.queue.length < 2) throw new Error('Karıştırmak için kuyrukta en az iki bekleyen parça olmalı.');
-      shuffleQueue(session.queue);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.karistir, `**${session.queue.length}** bekleyen parça yeniden sıralandı.`, colors.success)] });
-    }
-    throw new Error('Bu komut tanınmıyor. `/muzik-yardim` komutuna bak.');
+    await interaction.deferReply();
+    const out = await handle(interaction);
+    await interaction.editReply(out.row ? { embeds: [out.embed], components: [out.row] } : { embeds: [out] });
   } catch (error) {
-    console.error(`/${interaction.commandName} hatası:`, error.message);
-    const embed = makeEmbed('❌ İşlem tamamlanamadı', error.message, colors.error);
-    await interaction.editReply({ embeds: [embed] }).catch(() => {});
+    console.error('Etkileşim hatası:', error.message);
+    const payload = { embeds: [embed('❌ İşlem tamamlanamadı', error.message, colors.error)] };
+    if (interaction.deferred) await interaction.editReply(payload).catch(() => {});
+    else await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral }).catch(() => {});
   }
 });
 
-const healthServer = http.createServer((req, res) => {
-  if (req.url === '/health') {
-    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Beyazatlı Family Music Bot is healthy.');
-  }
-  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-  res.end('Music bot is running.');
-});
-healthServer.listen(Number(PORT) || 3000, '0.0.0.0');
+const server = http.createServer((_, res) => res.end('Music bot is running.')).listen(Number(PORT) || 3000, '0.0.0.0');
 
 client.once(Events.ClientReady, async () => {
   try {
-    const legacyNames = new Set(['play', 'pause', 'resume', 'skip', 'stop', 'queue', 'nowplaying', 'volume', 'loop', 'shuffle', 'youtube-search', 'music-help', 'leave']);
-    const scopes = [undefined, ...client.guilds.cache.keys()];
-    for (const guildId of scopes) {
-      try {
-        const registered = await client.application.commands.fetch(guildId ? { guildId } : undefined);
-        const oldCommands = registered.filter((command) => legacyNames.has(command.name));
-        for (const oldCommand of oldCommands) await client.application.commands.delete(oldCommand.id, guildId);
-      } catch (error) {
-        console.warn(`Eski İngilizce komutlar ${guildId ? `${guildId} sunucusunda` : 'globalde'} temizlenemedi:`, error.message);
-      }
-    }
-    const payload = commands.map((command) => command.toJSON());
-    if (GUILD_ID) await client.application.commands.set(payload, GUILD_ID);
-    else await client.application.commands.set(payload);
-    console.log(`${client.user.tag} hazır. ${GUILD_ID ? `Komutlar ${GUILD_ID} sunucusuna` : 'Global komutlar'} kaydedildi.`);
+    const payload = commands.map((c) => c.toJSON());
+    await client.application.commands.set(payload, GUILD_ID || undefined);
+    console.log(`${client.user.tag} hazır.`);
   } catch (error) {
     console.error('Slash komutları kaydedilemedi:', error.message);
   }
 });
 
-client.on('error', (error) => console.error('Discord istemci hatası:', error));
-process.on('unhandledRejection', (error) => console.error('İşlenmeyen promise hatası:', error));
-process.on('SIGINT', () => {
-  for (const guildId of sessions.keys()) destroySession(guildId);
-  client.destroy();
-  healthServer.close(() => process.exit(0));
-});
-process.on('SIGTERM', () => {
-  for (const guildId of sessions.keys()) destroySession(guildId);
-  client.destroy();
-  healthServer.close(() => process.exit(0));
-});
+client.on('error', (e) => console.error('Discord istemci hatası:', e));
+process.on('unhandledRejection', (e) => console.error('İşlenmeyen hata:', e));
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    for (const id of [...sessions.keys()]) destroySession(id);
+    client.destroy();
+    server.close(() => process.exit(0));
+  });
+}
 
 client.login(TOKEN);
