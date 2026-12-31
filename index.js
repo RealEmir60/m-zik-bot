@@ -78,28 +78,29 @@ const slash = (name, description) => new SlashCommandBuilder()
   .setContexts(0);
 
 const commands = [
-  slash('play', 'İzinli bir ses bağlantısını veya music klasöründeki dosyayı çal')
+  slash('oynat', 'İzinli bir ses bağlantısını veya music klasöründeki dosyayı çal')
     .addStringOption((o) => o.setName('kaynak').setDescription('Dosya adı veya izinli HTTPS ses akışı URL’si').setRequired(true).setMaxLength(1000)),
-  slash('pause', 'Çalan müziği duraklat'),
-  slash('resume', 'Duraklatılmış müziği devam ettir'),
-  slash('skip', 'Sıradaki parçaya geç'),
-  slash('stop', 'Müziği durdur ve kuyruğu temizle'),
-  slash('queue', 'Mevcut parçayı ve müzik kuyruğunu göster'),
-  slash('nowplaying', 'Şu anda çalan parçayı göster'),
-  slash('volume', 'Ses seviyesini ayarla')
+  slash('duraklat', 'Çalan müziği duraklat'),
+  slash('devam-et', 'Duraklatılmış müziği devam ettir'),
+  slash('atla', 'Sıradaki parçaya geç'),
+  slash('durdur', 'Müziği durdur ve kuyruğu temizle'),
+  slash('kuyruk', 'Mevcut parçayı ve müzik kuyruğunu göster'),
+  slash('simdi-calan', 'Şu anda çalan parçayı göster'),
+  slash('ses-seviyesi', 'Ses seviyesini ayarla')
     .addIntegerOption((o) => o.setName('seviye').setDescription('0 ile 100 arasında').setRequired(true).setMinValue(0).setMaxValue(100)),
-  slash('loop', 'Tekrar modunu ayarla')
+  slash('tekrar', 'Tekrar modunu ayarla')
     .addStringOption((o) => o.setName('mod').setDescription('Tek parça, tüm kuyruk veya kapalı').setRequired(true)
       .addChoices(
         { name: 'Kapalı', value: 'off' },
         { name: 'Parçayı tekrarla', value: 'track' },
         { name: 'Kuyruğu tekrarla', value: 'queue' },
       )),
-  slash('shuffle', 'Bekleyen parçaları karıştır'),
+  slash('karistir', 'Bekleyen parçaları karıştır'),
+  slash('sese-gir', 'Botu bulunduğun ses kanalına çağır'),
   slash('sesten-cik', 'Yalnızca yönetici rolüyle botu ses kanalından çıkar'),
-  slash('youtube-search', 'YouTube arama bağlantısı oluştur; ses akışı yapmaz')
+  slash('youtube-ara', 'YouTube arama bağlantısı oluştur; ses akışı yapmaz')
     .addStringOption((o) => o.setName('sorgu').setDescription('YouTube’da aranacak ifade').setRequired(true).setMaxLength(100)),
-  slash('music-help', 'Müzik komutlarını ve kaynak kurulumunu göster'),
+  slash('muzik-yardim', 'Müzik komutlarını ve kaynak kurulumunu göster'),
 ];
 
 function resolveTrack(input, requesterId) {
@@ -172,7 +173,7 @@ function getVoiceChannel(interaction) {
 function getSessionForVoice(interaction) {
   const voiceChannel = getVoiceChannel(interaction);
   const session = sessions.get(interaction.guildId);
-  if (!session) throw new Error('Şu anda aktif bir müzik kuyruğu yok. `/play` ile parça ekleyebilirsin.');
+  if (!session) throw new Error('Şu anda aktif bir müzik kuyruğu yok. `/oynat` ile parça ekleyebilirsin.');
   if (session.voiceChannelId !== voiceChannel.id) throw new Error('Bu komutu müzik botuyla aynı ses kanalındayken kullanmalısın.');
   clearIdleTimer(session);
   session.textChannelId = interaction.channelId;
@@ -339,19 +340,20 @@ function shuffleQueue(queue) {
 }
 
 const commandNames = {
-  play: '🎵 Parça sıraya eklendi',
-  pause: '⏸️ Müzik duraklatıldı',
-  resume: '▶️ Müzik devam ediyor',
-  skip: '⏭️ Parça atlandı',
-  stop: '⏹️ Oynatma durduruldu',
-  queue: '📜 Müzik kuyruğu',
-  nowplaying: '🎶 Şu an çalıyor',
-  volume: '🔊 Ses seviyesi ayarlandı',
-  loop: '🔁 Tekrar ayarı güncellendi',
-  shuffle: '🔀 Kuyruk karıştırıldı',
+  oynat: '🎵 Parça sıraya eklendi',
+  duraklat: '⏸️ Müzik duraklatıldı',
+  'devam-et': '▶️ Müzik devam ediyor',
+  atla: '⏭️ Parça atlandı',
+  durdur: '⏹️ Oynatma durduruldu',
+  kuyruk: '📜 Müzik kuyruğu',
+  'simdi-calan': '🎶 Şu an çalıyor',
+  'ses-seviyesi': '🔊 Ses seviyesi ayarlandı',
+  tekrar: '🔁 Tekrar ayarı güncellendi',
+  karistir: '🔀 Kuyruk karıştırıldı',
+  'sese-gir': '🔊 Ses kanalına katıldım',
   'sesten-cik': '👋 Sesten çıkıldı',
-  'youtube-search': '🔎 YouTube arama bağlantısı',
-  'music-help': '🎧 Müzik botu komutları',
+  'youtube-ara': '🔎 YouTube arama bağlantısı',
+  'muzik-yardim': '🎧 Müzik botu komutları',
 };
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -359,19 +361,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
   await interaction.deferReply();
   try {
     const name = interaction.commandName;
-    if (name === 'sesten-cik') {
+    if (name === 'sese-gir' || name === 'sesten-cik') {
       if (!YONETICI_ROLE_ID) throw new Error('Yönetici rolü ayarlanmamış. Hosting Environment alanına YONETICI_ROLE_ID eklenmeli.');
       const memberRoles = interaction.member?.roles;
       const hasManagerRole = Array.isArray(memberRoles)
         ? memberRoles.includes(YONETICI_ROLE_ID)
         : memberRoles?.cache?.has(YONETICI_ROLE_ID);
-      if (!hasManagerRole) throw new Error('Bu komutu yalnızca yönetici rolüne sahip kişiler kullanabilir.');
+      if (!hasManagerRole) throw new Error('Bu komutu yalnızca YONETICI_ROLE_ID rolüne sahip kişiler kullanabilir.');
+      if (name === 'sese-gir') {
+        const session = await createOrGetSession(interaction);
+        return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], `Bot <#${session.voiceChannelId}> kanalına katıldı. Müzik başlatmak için /oynat kullanabilirsin.`, colors.success)] });
+      }
       if (!sessions.has(interaction.guildId)) throw new Error('Bot şu anda bu sunucuda ses kanalında değil.');
       destroySession(interaction.guildId);
       return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], 'Bot ses kanalından çıkarıldı; oynatma durduruldu ve kuyruk temizlendi.', colors.info)] });
     }
 
-    if (name === 'play') {
+    if (name === 'oynat') {
       const track = resolveTrack(interaction.options.getString('kaynak'), interaction.user.id);
       const session = await createOrGetSession(interaction);
       if (session.queue.length >= MAX_QUEUE) throw new Error(`Kuyruk en fazla ${MAX_QUEUE} bekleyen parçayı alabilir.`);
@@ -381,38 +387,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return await interaction.editReply({ embeds: [makeEmbed(commandNames.play, `**${track.title}** kuyruğa eklendi.\nKaynak: ${track.sourceLabel}\nİsteyen: ${interaction.user}\nSıra: **${place}**`, colors.success)] });
     }
 
-    if (name === 'youtube-search') {
+    if (name === 'youtube-ara') {
       const query = interaction.options.getString('sorgu');
       const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
       return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], `[YouTube’da “${query}” aramasını aç](${url})\n\nBu komut yalnızca YouTube arama bağlantısı oluşturur; ses çekmez veya ses kanalında oynatmaz.`, colors.info)] });
     }
 
-    if (name === 'music-help') {
+    if (name === 'muzik-yardim') {
       return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], [
-        '`/play kaynak:<dosya adı veya izinli HTTPS URL>` — parça ekle',
-        '`/pause` ve `/resume` — duraklat/devam ettir',
-        '`/skip` — sıradaki parçaya geç',
-        '`/stop` — çalanı durdur ve kuyruğu boşalt',
-        '`/queue` ve `/nowplaying` — sıra/çalan parçayı gör',
-        '`/volume seviye:0-100` — ses düzeyini ayarla',
-        '`/loop mod:kapalı|parça|kuyruk` ve `/shuffle` — sıra kontrolleri',
-        '`/sesten-cik` — yalnızca `YONETICI_ROLE_ID` rolüne sahip kişiler botu ses kanalından çıkarabilir',
-        '`/youtube-search sorgu:` — YouTube arama bağlantısı oluşturur, ses akışı yapmaz',
+        '`/oynat kaynak:<dosya adı veya izinli HTTPS URL>` — parça ekle',
+        '`/duraklat` ve `/devam-et` — duraklat/devam ettir',
+        '`/sese-gir` — yönetici rolüyle botu bulunduğun ses kanalına çağır',
+        '`/atla` — sıradaki parçaya geç',
+        '`/durdur` — çalanı durdur ve kuyruğu boşalt',
+        '`/kuyruk` ve `/simdi-calan` — sıra/çalan parçayı gör',
+        '`/ses-seviyesi seviye:0-100` — ses düzeyini ayarla',
+        '`/tekrar mod:kapalı|parça|kuyruk` ve `/karistir` — sıra kontrolleri',
+        '`/sesten-cik` — yönetici rolüyle botu ses kanalından çıkar',
+        '`/youtube-ara sorgu:` — YouTube arama bağlantısı oluşturur, ses akışı yapmaz',
         '',
         'Yerel parçalar `music/` klasöründe bulunmalı. Dış bağlantılar yalnızca `MUSIC_ALLOWED_HOSTS` içinde izin verilen, doğrudan ve kullanım hakkınız olan ses akışlarından kabul edilir.',
       ].join('\n'), colors.info)] });
     }
 
     const session = getSessionForVoice(interaction);
-    if (name === 'pause') {
+    if (name === 'duraklat') {
       if (!session.current || !session.player.pause()) throw new Error('Şu anda duraklatılabilecek bir parça yok.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.pause, `**${session.current.title}** duraklatıldı.`, colors.info)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.duraklat, `**${session.current.title}** duraklatıldı.`, colors.info)] });
     }
-    if (name === 'resume') {
+    if (name === 'devam-et') {
       if (!session.player.unpause()) throw new Error('Oynatıcı duraklatılmış durumda değil.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.resume, session.current ? `**${session.current.title}** devam ediyor.` : 'Oynatma devam ediyor.', colors.success)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames['devam-et'], session.current ? `**${session.current.title}** devam ediyor.` : 'Oynatma devam ediyor.', colors.success)] });
     }
-    if (name === 'skip') {
+    if (name === 'atla') {
       if (!session.current) throw new Error('Atlanacak parça yok.');
       const skipped = session.current;
       const oldProcess = session.ffmpeg;
@@ -420,9 +427,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       session.skipCurrent = true;
       session.player.stop(true);
       if (oldProcess && oldProcess.exitCode === null) oldProcess.kill('SIGKILL');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.skip, `**${skipped.title}** atlandı.`, colors.info)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.atla, `**${skipped.title}** atlandı.`, colors.info)] });
     }
-    if (name === 'stop') {
+    if (name === 'durdur') {
       const oldProcess = session.ffmpeg;
       session.ffmpeg = null;
       session.manualStop = true;
@@ -433,35 +440,35 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (oldProcess && oldProcess.exitCode === null) oldProcess.kill('SIGKILL');
       session.player.stop(true);
       setImmediate(() => { session.manualStop = false; });
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.stop, 'Çalan parça durduruldu ve bekleyen kuyruk temizlendi. Bot ses kanalında kalacak.', colors.warning)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.durdur, 'Çalan parça durduruldu ve bekleyen kuyruk temizlendi. Bot ses kanalında kalacak.', colors.warning)] });
     }
-    if (name === 'queue') {
+    if (name === 'kuyruk') {
       const tracks = [...(session.current ? [session.current] : []), ...session.queue];
       if (!tracks.length) throw new Error('Kuyruk boş.');
       const lines = tracks.slice(0, 20).map((track, index) => `${index === 0 && session.current ? '▶️' : `**${index + 1}.**`} **${track.title}** · ${track.sourceLabel}`);
       const more = tracks.length > 20 ? `\n… ve **${tracks.length - 20}** parça daha.` : '';
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.queue, `${lines.join('\n')}${more}\n\nBekleyen: **${session.queue.length}** · Tekrar: **${session.loop}**`, colors.info)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.kuyruk, `${lines.join('\n')}${more}\n\nBekleyen: **${session.queue.length}** · Tekrar: **${session.loop}**`, colors.info)] });
     }
-    if (name === 'nowplaying') {
+    if (name === 'simdi-calan') {
       if (!session.current) throw new Error('Şu anda parça çalmıyor.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.nowplaying, `**${session.current.title}**\nKaynak: ${session.current.sourceLabel}\nİsteyen: <@${session.current.requesterId}>\nTekrar: **${session.loop}**`, colors.success)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames['simdi-calan'], `**${session.current.title}**\nKaynak: ${session.current.sourceLabel}\nİsteyen: <@${session.current.requesterId}>\nTekrar: **${session.loop}**`, colors.success)] });
     }
-    if (name === 'volume') {
+    if (name === 'ses-seviyesi') {
       const volume = interaction.options.getInteger('seviye');
       session.volume = volume;
       session.resource?.volume?.setVolume(volume / 100);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.volume, `Yeni ses seviyesi: **${volume}%**`, colors.success)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames['ses-seviyesi'], `Yeni ses seviyesi: **${volume}%**`, colors.success)] });
     }
-    if (name === 'loop') {
+    if (name === 'tekrar') {
       session.loop = interaction.options.getString('mod');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.loop, `Tekrar modu: **${session.loop}**`, colors.success)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.tekrar, `Tekrar modu: **${session.loop}**`, colors.success)] });
     }
-    if (name === 'shuffle') {
+    if (name === 'karistir') {
       if (session.queue.length < 2) throw new Error('Karıştırmak için kuyrukta en az iki bekleyen parça olmalı.');
       shuffleQueue(session.queue);
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.shuffle, `**${session.queue.length}** bekleyen parça yeniden sıralandı.`, colors.success)] });
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.karistir, `**${session.queue.length}** bekleyen parça yeniden sıralandı.`, colors.success)] });
     }
-    throw new Error('Bu komut tanınmıyor. `/music-help` komutuna bak.');
+    throw new Error('Bu komut tanınmıyor. `/muzik-yardim` komutuna bak.');
   } catch (error) {
     console.error(`/${interaction.commandName} hatası:`, error.message);
     const embed = makeEmbed('❌ İşlem tamamlanamadı', error.message, colors.error);
@@ -481,6 +488,17 @@ healthServer.listen(Number(PORT) || 3000, '0.0.0.0');
 
 client.once(Events.ClientReady, async () => {
   try {
+    const legacyNames = new Set(['play', 'pause', 'resume', 'skip', 'stop', 'queue', 'nowplaying', 'volume', 'loop', 'shuffle', 'youtube-search', 'music-help', 'leave']);
+    const scopes = [undefined, ...client.guilds.cache.keys()];
+    for (const guildId of scopes) {
+      try {
+        const registered = await client.application.commands.fetch(guildId ? { guildId } : undefined);
+        const oldCommands = registered.filter((command) => legacyNames.has(command.name));
+        for (const oldCommand of oldCommands) await client.application.commands.delete(oldCommand.id, guildId);
+      } catch (error) {
+        console.warn(`Eski İngilizce komutlar ${guildId ? `${guildId} sunucusunda` : 'globalde'} temizlenemedi:`, error.message);
+      }
+    }
     const payload = commands.map((command) => command.toJSON());
     if (GUILD_ID) await client.application.commands.set(payload, GUILD_ID);
     else await client.application.commands.set(payload);
