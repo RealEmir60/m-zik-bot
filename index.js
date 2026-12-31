@@ -10,7 +10,7 @@ const { Readable } = require('node:stream');
 const ffmpegPath = require('ffmpeg-static');
 const {
   Client, GatewayIntentBits, ActivityType, Events, SlashCommandBuilder, EmbedBuilder, MessageFlags,
-  ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
 } = require('discord.js');
 const {
   AudioPlayerStatus, NoSubscriberBehavior, StreamType, VoiceConnectionStatus,
@@ -162,29 +162,79 @@ async function resolveTrack(value) {
 
 /* ---------- Oynatma ---------- */
 function panel(session) {
-  const button = (id, label, style = ButtonStyle.Secondary) => new ButtonBuilder().setCustomId(`muzik:${id}`).setLabel(label).setStyle(style);
-  return new ActionRowBuilder().addComponents(
-    button('pause', session.player.state.status === AudioPlayerStatus.Paused ? '▶️ Devam' : '⏸️ Duraklat', ButtonStyle.Primary),
-    button('skip', '⏭️ Atla'),
-    button('loop', `🔁 ${loopNames[session.loop]}`),
-    button('shuffle', '🔀 Karıştır'),
-    button('stop', '⏹️ Durdur', ButtonStyle.Danger),
-  );
+  const button = (id, emoji, label, style = ButtonStyle.Secondary) =>
+    new ButtonBuilder().setCustomId(`muzik:${id}`).setEmoji(emoji).setLabel(label).setStyle(style);
+  const paused = session.player.state.status === AudioPlayerStatus.Paused;
+  const rows = [
+    new ActionRowBuilder().addComponents(
+      button('prev', '⏮️', 'Önceki').setDisabled(!session.history.length),
+      button('pause', paused ? '▶️' : '⏸️', paused ? 'Devam' : 'Duraklat', paused ? ButtonStyle.Success : ButtonStyle.Primary),
+      button('skip', '⏭️', 'Sonraki'),
+      button('stop', '⏹️', 'Durdur', ButtonStyle.Danger),
+    ),
+    new ActionRowBuilder().addComponents(
+      button('voldown', '🔉', 'Kıs').setDisabled(session.volume <= 0),
+      button('volup', '🔊', 'Aç').setDisabled(session.volume >= 100),
+      button('loop', '🔁', loopNames[session.loop], session.loop === 'off' ? ButtonStyle.Secondary : ButtonStyle.Success),
+      button('shuffle', '🔀', 'Karıştır').setDisabled(session.queue.length < 2),
+      button('queue', '📜', 'Kuyruk'),
+    ),
+  ];
+  if (session.queue.length) {
+    rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+      .setCustomId('muzik:jump')
+      .setPlaceholder('🎵 Sıradan bir şarkı seç')
+      .addOptions(session.queue.slice(0, 25).map((t, n) => ({
+        label: `${n + 1}. ${t.title}`.slice(0, 100),
+        description: String(t.artist || t.source).slice(0, 100),
+        value: `${n}`,
+      })))));
+  }
+  return rows;
+}
+
+function progress(session) {
+  const t = session.current;
+  if (t.live) return '🔴 **CANLI YAYIN**';
+  if (!t.duration) return '';
+  const now = Math.min((session.resource?.playbackDuration ?? 0) / 1000, t.duration);
+  const pos = Math.min(14, Math.floor((now / t.duration) * 15));
+  return `\`${clock(Math.floor(now) || 0).replace('Canlı', '0:00')}\` ${'▬'.repeat(pos)}🔘${'▬'.repeat(14 - pos)} \`${clock(t.duration)}\``;
 }
 
 function nowPlaying(session) {
   const t = session.current;
-  const links = [t.pageUrl && `[Parça sayfası](${t.pageUrl})`, t.licenseUrl && `[Lisans](${t.licenseUrl})`].filter(Boolean).join(' · ');
-  return embed('🎶 Şimdi çalıyor', [`**${t.title}**`, links].filter(Boolean).join('\n'), colors.success)
+  const paused = session.player.state.status === AudioPlayerStatus.Paused;
+  const next = session.queue[0];
+  const card = embed(String(t.title).slice(0, 256), [`👤 **${t.artist}**`, progress(session)].filter(Boolean).join('\n\n'), paused ? colors.warning : colors.brand)
+    .setAuthor({ name: paused ? '⏸️ Duraklatıldı' : '🎶 Şimdi çalıyor', iconURL: client.user?.displayAvatarURL() })
     .addFields(
-      { name: 'Sanatçı', value: String(t.artist).slice(0, 100), inline: true },
-      { name: 'Süre', value: clock(t.duration), inline: true },
-      { name: 'Kaynak', value: t.source, inline: true },
-      { name: 'İsteyen', value: `<@${t.requesterId}>`, inline: true },
-      { name: 'Ses', value: `%${session.volume}`, inline: true },
-      { name: 'Sırada', value: `${session.queue.length}`, inline: true },
+      { name: '🎧 İsteyen', value: `<@${t.requesterId}>`, inline: true },
+      { name: '🔊 Ses', value: `%${session.volume}`, inline: true },
+      { name: '📜 Sırada', value: `${session.queue.length} şarkı`, inline: true },
     )
-    .setThumbnail(t.image ?? null);
+    .setFooter({ text: `${BRAND_NAME} • ${t.source}${next ? ` • Sonraki: ${next.title}`.slice(0, 150) : ''}` });
+  if (t.pageUrl) card.setURL(t.pageUrl);
+  if (t.licenseUrl) card.addFields({ name: '📄 Lisans', value: `[Bilgi](${t.licenseUrl})`, inline: true });
+  if (t.image) card.setThumbnail(t.image);
+  return card;
+}
+
+const view = (session) => ({ embeds: [nowPlaying(session)], components: panel(session) });
+function refresh(session) {
+  if (session.current) session.message?.edit(view(session)).catch(() => {});
+}
+// İlerleme çubuğunu güncelle
+setInterval(() => {
+  for (const session of sessions.values()) {
+    if (session.player.state.status === AudioPlayerStatus.Playing && !session.current?.live) refresh(session);
+  }
+}, 15_000);
+
+function queueCard(session) {
+  const lines = session.queue.slice(0, 15).map((t, n) => `**${n + 1}.** ${t.title} — ${t.artist} (${t.live ? 'Canlı' : clock(t.duration)})`);
+  const more = session.queue.length > 15 ? `\n… ve ${session.queue.length - 15} şarkı daha.` : '';
+  return embed('📜 Kuyruk', `▶️ **${session.current.title}**\n\n${lines.join('\n') || 'Sırada şarkı yok.'}${more}`, colors.info);
 }
 
 const channelOf = (session) => client.channels.cache.get(session.textChannelId);
@@ -266,7 +316,7 @@ async function startNext(session) {
     session.resource.volume.setVolume(session.volume / 100);
     session.player.play(session.resource);
     removePanel(session);
-    session.message = await say(session, { embeds: [nowPlaying(session)], components: [panel(session)] });
+    session.message = await say(session, view(session));
   } catch (error) {
     console.error('Parça başlatılamadı:', error.message);
     session.current = null;
@@ -282,11 +332,13 @@ function onTrackEnd(session) {
   session.current = null;
   session.resource = null;
   killFfmpeg(session);
+  if (!session.back) session.history = [...session.history, ended].slice(-20);
   if (!session.skip) {
     if (session.loop === 'track') session.queue.unshift(ended);
     else if (session.loop === 'queue') session.queue.push(ended);
   }
   session.skip = false;
+  session.back = false;
   if (session.queue.length) return void startNext(session);
   removePanel(session);
   say(session, { embeds: [embed('✅ Kuyruk tamamlandı', 'Seste bekliyorum, /oynat ile devam edebilirsin.', colors.info)] });
@@ -323,7 +375,7 @@ async function getSession(interaction) {
   session = {
     guildId: interaction.guildId, voiceChannelId: voice.id, textChannelId: interaction.channelId,
     connection, player, queue: [], current: null, resource: null, ffmpeg: null, message: null,
-    volume: 60, loop: 'off', skip: false,
+    volume: 60, loop: 'off', skip: false, back: false, history: [],
   };
   sessions.set(interaction.guildId, session);
   connection.subscribe(player);
@@ -350,12 +402,36 @@ async function getSession(interaction) {
 }
 
 // Komutlar ve butonlar aynı işlemleri kullanır
-function control(session, action) {
+function control(session, action, value) {
   const paused = session.player.state.status === AudioPlayerStatus.Paused;
   if (action === 'pause' || action === 'resume') {
     const resume = action === 'resume' || paused;
     if (!(resume ? session.player.unpause() : session.player.pause())) throw new Error('Bu işlem şu an yapılamıyor.');
     return resume ? '▶️ Müzik devam ediyor.' : '⏸️ Müzik duraklatıldı.';
+  }
+  if (action === 'voldown' || action === 'volup') {
+    session.volume = Math.max(0, Math.min(100, session.volume + (action === 'volup' ? 10 : -10)));
+    session.resource?.volume?.setVolume(session.volume / 100);
+    return `🔊 Ses: %${session.volume}`;
+  }
+  if (action === 'prev') {
+    const previous = session.history.pop();
+    if (!previous) throw new Error('Önceki şarkı yok.');
+    session.queue.unshift(previous, ...(session.current ? [session.current] : []));
+    if (session.current) {
+      session.skip = true;
+      session.back = true;
+      session.player.stop(true);
+    } else void startNext(session);
+    return '⏮️ Önceki şarkıya dönüldü.';
+  }
+  if (action === 'jump') {
+    const [chosen] = session.queue.splice(Number(value), 1);
+    if (!chosen) throw new Error('Bu şarkı artık kuyrukta değil.');
+    session.queue.unshift(chosen);
+    session.skip = true;
+    session.player.stop(true);
+    return `🎵 **${chosen.title}** açılıyor.`;
   }
   if (action === 'skip') {
     if (!session.current) throw new Error('Atlanacak parça yok.');
@@ -400,6 +476,7 @@ async function enqueue(interaction, track) {
     session.player.stop(true);
   }
   void startNext(session);
+  refresh(session);
   return embed('✅ Sıraya eklendi', `**${track.title}** — ${track.artist}\nKaynak: ${track.source} · Sıra: **${place}**`, colors.success)
     .setThumbnail(track.image ?? null);
 }
@@ -496,10 +573,8 @@ async function handle(interaction) {
     return embed('🔁 Tekrar', `**${loopNames[session.loop]}**`, colors.success);
   }
   if (!session.current) throw new Error('Şu anda parça çalmıyor.');
-  if (name === 'simdi-calan') return { embed: nowPlaying(session), row: panel(session) };
-  const lines = session.queue.slice(0, 15).map((t, n) => `**${n + 1}.** ${t.title} — ${t.artist} (${clock(t.duration)})`);
-  const more = session.queue.length > 15 ? `\n… ve ${session.queue.length - 15} parça daha.` : '';
-  return embed('📜 Kuyruk', `▶️ **${session.current.title}**\n${lines.join('\n')}${more}`, colors.info);
+  if (name === 'simdi-calan') return view(session);
+  return queueCard(session);
 }
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -507,20 +582,26 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isAutocomplete()) {
     return void autocomplete(interaction).catch((e) => console.warn('Arama önerisi:', e.message));
   }
-  const isButton = interaction.isButton() && interaction.customId.startsWith('muzik:');
+  const isButton = (interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('muzik:');
   if (!isButton && !interaction.isChatInputCommand()) return;
   try {
     if (isButton) {
       const session = activeSession(interaction);
       const action = interaction.customId.split(':')[1];
-      const text = control(session, action);
+      if (action === 'queue') {
+        if (!session.current) throw new Error('Şu anda şarkı çalmıyor.');
+        return void await interaction.reply({ embeds: [queueCard(session)], flags: MessageFlags.Ephemeral });
+      }
+      const text = control(session, action, interaction.values?.[0]);
       if (action === 'stop') return void await interaction.reply({ embeds: [embed('🎛️ Müzik', `${text}\n${interaction.user}`, colors.warning)] });
-      if (action === 'skip' || !session.current) return void await interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
-      return void await interaction.update({ embeds: [nowPlaying(session)], components: [panel(session)] });
+      // Şarkı değişiyorsa yeni panel zaten gönderilecek
+      if (['skip', 'prev', 'jump'].includes(action)) return void await interaction.deferUpdate();
+      if (!session.current) return void await interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
+      return void await interaction.update(view(session));
     }
     await interaction.deferReply();
     const out = await handle(interaction);
-    await interaction.editReply(out.row ? { embeds: [out.embed], components: [out.row] } : { embeds: [out] });
+    await interaction.editReply(out.components ? out : { embeds: [out] });
   } catch (error) {
     console.error('Etkileşim hatası:', error.message);
     const payload = { embeds: [embed('❌ İşlem tamamlanamadı', error.message, colors.error)] };
