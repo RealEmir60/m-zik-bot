@@ -31,6 +31,7 @@ const {
   TOKEN,
   GUILD_ID = '',
   YONETICI_ROLE_ID = '',
+  JAMENDO_CLIENT_ID = '',
   MUSIC_ALLOWED_HOSTS = '',
   MUSIC_DIR = 'music',
   PORT = '3000',
@@ -78,8 +79,8 @@ const slash = (name, description) => new SlashCommandBuilder()
   .setContexts(0);
 
 const commands = [
-  slash('oynat', 'İzinli bir ses bağlantısını veya music klasöründeki dosyayı çal')
-    .addStringOption((o) => o.setName('kaynak').setDescription('Dosya adı veya izinli HTTPS ses akışı URL’si').setRequired(true).setMaxLength(1000)),
+  slash('oynat', 'Şarkı adı, yerel dosya veya izinli ses bağlantısını çal')
+    .addStringOption((o) => o.setName('kaynak').setDescription('Şarkı adı, music dosya adı veya izinli HTTPS URL').setRequired(true).setMaxLength(1000)),
   slash('duraklat', 'Çalan müziği duraklat'),
   slash('devam-et', 'Duraklatılmış müziği devam ettir'),
   slash('atla', 'Sıradaki parçaya geç'),
@@ -103,7 +104,7 @@ const commands = [
   slash('muzik-yardim', 'Müzik komutlarını ve kaynak kurulumunu göster'),
 ];
 
-function resolveTrack(input, requesterId) {
+async function resolveTrack(input, requesterId) {
   const value = input.trim();
   if (/^https?:\/\//i.test(value)) {
     let url;
@@ -126,23 +127,79 @@ function resolveTrack(input, requesterId) {
     };
   }
 
-  if (!value || value.includes('/') || value.includes('\\') || value === '.' || value === '..') {
-    throw new Error('Yerel dosya için yalnızca music klasöründeki dosya adını yaz.');
+  if (!value) throw new Error('Bir şarkı adı, dosya adı veya URL yazmalısın.');
+  if (!value.includes('/') && !value.includes('\\') && value !== '.' && value !== '..') {
+    const requested = value.toLowerCase();
+    const file = fs.readdirSync(MUSIC_PATH).find((name) => name.toLowerCase() === requested);
+    if (file) {
+      const extension = path.extname(file).toLowerCase();
+      if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('Bu dosya biçimi desteklenmiyor.');
+      const fullPath = path.resolve(MUSIC_PATH, file);
+      if (!fullPath.startsWith(`${MUSIC_PATH}${path.sep}`)) throw new Error('Geçersiz dosya yolu.');
+      return {
+        title: path.basename(file, extension),
+        input: fullPath,
+        kind: 'file',
+        sourceLabel: `music/${file}`,
+        requesterId,
+      };
+    }
   }
-  const requested = value.toLowerCase();
-  const file = fs.readdirSync(MUSIC_PATH).find((name) => name.toLowerCase() === requested);
-  if (!file) throw new Error(`“${value}” music klasöründe bulunamadı.`);
-  const extension = path.extname(file).toLowerCase();
-  if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('Bu dosya biçimi desteklenmiyor.');
-  const fullPath = path.resolve(MUSIC_PATH, file);
-  if (!fullPath.startsWith(`${MUSIC_PATH}${path.sep}`)) throw new Error('Geçersiz dosya yolu.');
+
+  if (!JAMENDO_CLIENT_ID) {
+    throw new Error('Şarkı adına göre arama için hosting Environment alanına JAMENDO_CLIENT_ID eklenmeli.');
+  }
+
+  const endpoint = new URL('https://api.jamendo.com/v3.0/tracks/');
+  endpoint.search = new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID,
+    format: 'json',
+    namesearch: value,
+    type: 'single albumtrack',
+    limit: '10',
+    audioformat: 'mp32',
+    include: 'licenses',
+  }).toString();
+
+  let response;
+  try {
+    response = await fetch(endpoint, { signal: AbortSignal.timeout(15_000) });
+  } catch (error) {
+    throw new Error(`Jamendo aramasına bağlanılamadı: ${error.message}`);
+  }
+  if (!response.ok) throw new Error(`Jamendo API yanıt vermedi (HTTP ${response.status}).`);
+  const data = await response.json();
+  if (data.headers?.status !== 'success') {
+    throw new Error(data.headers?.error_message || 'Jamendo araması başarısız oldu; Client ID ayarını kontrol et.');
+  }
+
+  const match = data.results?.find((item) => item.audio && item.shareurl && (item.license_ccurl || item.licenses?.ccurl || item.licenses?.url));
+  if (!match) throw new Error(`Jamendo kataloğunda “${value}” için çalınabilir bir parça bulunamadı.`);
+  let streamUrl;
+  try { streamUrl = new URL(match.audio); } catch { throw new Error('Jamendo geçerli bir ses akışı adresi döndürmedi.'); }
+  if (streamUrl.protocol !== 'https:') throw new Error('Jamendo güvenli olmayan bir ses bağlantısı döndürdü; parça oynatılamadı.');
+  const licenseUrl = match.license_ccurl || match.licenses?.ccurl || match.licenses?.url || '';
+
   return {
-    title: path.basename(file, extension),
-    input: fullPath,
-    kind: 'file',
-    sourceLabel: `music/${file}`,
+    title: match.name || value,
+    input: streamUrl.toString(),
+    kind: 'jamendo',
+    sourceLabel: 'Jamendo',
+    artistName: match.artist_name || 'Sanatçı bilgisi yok',
+    pageUrl: match.shareurl,
+    licenseUrl,
     requesterId,
   };
+}
+
+function trackAttribution(track) {
+  if (track.kind !== 'jamendo') return '';
+  return [
+    `Sanatçı: ${track.artistName}`,
+    `[Jamendo parça sayfası](${track.pageUrl})`,
+    track.licenseUrl ? `[Lisans bilgisi](${track.licenseUrl})` : null,
+    'Katalog: Jamendo',
+  ].filter(Boolean).join('\n');
 }
 
 function clearIdleTimer(session) {
@@ -311,7 +368,8 @@ async function startNext(session) {
     resource.volume.setVolume(session.volume / 100);
     session.resource = resource;
     session.player.play(resource);
-    await sendChannel(session.textChannelId, makeEmbed('🎵 Şimdi çalıyor', `**${track.title}**\nKaynak: ${track.sourceLabel}\nİsteyen: <@${track.requesterId}>`, colors.success));
+    const playingDetails = [`**${track.title}**`, trackAttribution(track), `Kaynak: ${track.sourceLabel}`, `İsteyen: <@${track.requesterId}>`].filter(Boolean).join('\n');
+    await sendChannel(session.textChannelId, makeEmbed('🎵 Şimdi çalıyor', playingDetails, colors.success));
   } catch (error) {
     console.error('Parça başlatılamadı:', error.message);
     session.current = null;
@@ -378,13 +436,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (name === 'oynat') {
-      const track = resolveTrack(interaction.options.getString('kaynak'), interaction.user.id);
+      const track = await resolveTrack(interaction.options.getString('kaynak'), interaction.user.id);
       const session = await createOrGetSession(interaction);
       if (session.queue.length >= MAX_QUEUE) throw new Error(`Kuyruk en fazla ${MAX_QUEUE} bekleyen parçayı alabilir.`);
       session.queue.push(track);
       if (!session.current && !session.starting) void startNext(session);
       const place = session.current ? session.queue.length : 1;
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames.play, `**${track.title}** kuyruğa eklendi.\nKaynak: ${track.sourceLabel}\nİsteyen: ${interaction.user}\nSıra: **${place}**`, colors.success)] });
+      const queuedDetails = [`**${track.title}** kuyruğa eklendi.`, trackAttribution(track), `Kaynak: ${track.sourceLabel}`, `İsteyen: ${interaction.user}`, `Sıra: **${place}**`].filter(Boolean).join('\n');
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames.oynat, queuedDetails, colors.success)] });
     }
 
     if (name === 'youtube-ara') {
@@ -395,7 +454,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (name === 'muzik-yardim') {
       return await interaction.editReply({ embeds: [makeEmbed(commandNames[name], [
-        '`/oynat kaynak:<dosya adı veya izinli HTTPS URL>` — parça ekle',
+        '`/oynat kaynak:<şarkı adı|dosya adı|izinli HTTPS URL>` — şarkı adını Jamendo’da arar; yerel dosya/URL de çalar',
         '`/duraklat` ve `/devam-et` — duraklat/devam ettir',
         '`/sese-gir` — yönetici rolüyle botu bulunduğun ses kanalına çağır',
         '`/atla` — sıradaki parçaya geç',
@@ -406,7 +465,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         '`/sesten-cik` — yönetici rolüyle botu ses kanalından çıkar',
         '`/youtube-ara sorgu:` — YouTube arama bağlantısı oluşturur, ses akışı yapmaz',
         '',
-        'Yerel parçalar `music/` klasöründe bulunmalı. Dış bağlantılar yalnızca `MUSIC_ALLOWED_HOSTS` içinde izin verilen, doğrudan ve kullanım hakkınız olan ses akışlarından kabul edilir.',
+        'Şarkı adıyla arama için `JAMENDO_CLIENT_ID` Environment değişkeni gerekir. Jamendo sonuçlarında sanatçı ve kaynak bağlantısı gösterilir; katalog, tüm popüler şarkıları kapsamayabilir.',
+        'Yerel parçalar `music/` klasöründe bulunmalı. Diğer dış bağlantılar yalnızca `MUSIC_ALLOWED_HOSTS` içinde izin verilen, doğrudan ve kullanım hakkınız olan ses akışlarından kabul edilir.',
       ].join('\n'), colors.info)] });
     }
 
@@ -445,13 +505,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (name === 'kuyruk') {
       const tracks = [...(session.current ? [session.current] : []), ...session.queue];
       if (!tracks.length) throw new Error('Kuyruk boş.');
-      const lines = tracks.slice(0, 20).map((track, index) => `${index === 0 && session.current ? '▶️' : `**${index + 1}.**`} **${track.title}** · ${track.sourceLabel}`);
+      const lines = tracks.slice(0, 20).map((track, index) => {
+        const artist = track.artistName ? ` — ${track.artistName}` : '';
+        const link = track.pageUrl ? ` · [Jamendo parça sayfası](${track.pageUrl})` : '';
+        return `${index === 0 && session.current ? '▶️' : `**${index + 1}.**`} **${track.title}**${artist} · ${track.sourceLabel}${link}`;
+      });
       const more = tracks.length > 20 ? `\n… ve **${tracks.length - 20}** parça daha.` : '';
       return await interaction.editReply({ embeds: [makeEmbed(commandNames.kuyruk, `${lines.join('\n')}${more}\n\nBekleyen: **${session.queue.length}** · Tekrar: **${session.loop}**`, colors.info)] });
     }
     if (name === 'simdi-calan') {
       if (!session.current) throw new Error('Şu anda parça çalmıyor.');
-      return await interaction.editReply({ embeds: [makeEmbed(commandNames['simdi-calan'], `**${session.current.title}**\nKaynak: ${session.current.sourceLabel}\nİsteyen: <@${session.current.requesterId}>\nTekrar: **${session.loop}**`, colors.success)] });
+      const details = [`**${session.current.title}**`, trackAttribution(session.current), `Kaynak: ${session.current.sourceLabel}`, `İsteyen: <@${session.current.requesterId}>`, `Tekrar: **${session.loop}**`].filter(Boolean).join('\n');
+      return await interaction.editReply({ embeds: [makeEmbed(commandNames['simdi-calan'], details, colors.success)] });
     }
     if (name === 'ses-seviyesi') {
       const volume = interaction.options.getInteger('seviye');
