@@ -202,6 +202,8 @@ function progress(session) {
   return `\`${clock(Math.floor(now) || 0).replace('Canlı', '0:00')}\` ${'▬'.repeat(pos)}🔘${'▬'.repeat(14 - pos)} \`${clock(t.duration)}\``;
 }
 
+const validUrl = (u) => (/^https?:\/\//i.test(u ?? '') && URL.canParse(u) && !/\s/.test(u) ? u : null);
+
 function nowPlaying(session) {
   const t = session.current;
   const paused = session.player.state.status === AudioPlayerStatus.Paused;
@@ -214,9 +216,9 @@ function nowPlaying(session) {
       { name: '📜 Sırada', value: `${session.queue.length} şarkı`, inline: true },
     )
     .setFooter({ text: `${BRAND_NAME} • ${t.source}${next ? ` • Sonraki: ${next.title}`.slice(0, 150) : ''}` });
-  if (t.pageUrl) card.setURL(t.pageUrl);
-  if (t.licenseUrl) card.addFields({ name: '📄 Lisans', value: `[Bilgi](${t.licenseUrl})`, inline: true });
-  if (t.image) card.setThumbnail(t.image);
+  if (validUrl(t.pageUrl)) card.setURL(t.pageUrl);
+  if (validUrl(t.licenseUrl)) card.addFields({ name: '📄 Lisans', value: `[Bilgi](${t.licenseUrl})`, inline: true });
+  if (validUrl(t.image)) card.setThumbnail(t.image);
   return card;
 }
 
@@ -321,7 +323,7 @@ async function startNext(session) {
     console.error('Parça başlatılamadı:', error.message);
     session.current = null;
     killFfmpeg(session);
-    await say(session, { embeds: [embed('⚠️ Parça açılamadı', `**${track.title}** oynatılamadı.`, colors.warning)] });
+    await say(session, { embeds: [embed('⚠️ Parça açılamadı', `**${track.title}** oynatılamadı.\nSebep: \`${String(error.message).slice(0, 300)}\``, colors.warning)] });
     void startNext(session);
   }
 }
